@@ -1,0 +1,98 @@
+<div id="arc-properties-concept" class="viz-dotted-background">
+  <section class="arc-dialog" aria-label="Макет свойств дуги">
+    <header><strong>Свойства дуги</strong><span>Концепт · центр и радиус</span></header>
+    <div class="arc-layout">
+      <form class="arc-fields" onsubmit="return false">
+        <div class="arc-pair">
+          <label>Центр X, мм<input name="cx" type="number" step="0.1" value="0"></label>
+          <label>Центр Y, мм<input name="cy" type="number" step="0.1" value="0"></label>
+        </div>
+        <label>Радиус, мм<input name="radius" type="number" min="0.001" step="0.5" value="5"></label>
+        <label>Угол начала, °<input name="start" type="number" step="5" value="30"></label>
+        <label>Размах, °<input name="sweep" type="number" min="0.001" max="359.999" step="5" value="120"></label>
+        <div class="arc-presets" aria-label="Готовые значения размаха">
+          <button type="button" data-sweep="90">90°</button>
+          <button type="button" data-sweep="180">180°</button>
+          <button type="button" data-sweep="270">270°</button>
+        </div>
+        <label>Направление<select name="direction"><option value="1">Против часовой стрелки</option><option value="-1">По часовой стрелке</option></select></label>
+        <div class="arc-error" role="alert" hidden></div>
+      </form>
+      <div class="arc-preview">
+        <svg class="arc-drawing" role="img" aria-label="Дуга с центром C, началом A и концом B"></svg>
+        <div class="arc-caption">0° → вправо · положительный угол ↑</div>
+        <output class="arc-values" aria-live="polite"></output>
+      </div>
+    </div>
+    <footer>При изменении радиуса сохраняются центр и углы.</footer>
+  </section>
+</div>
+<style>
+#arc-properties-concept {padding:12px 0;color-scheme:light dark;}
+#arc-properties-concept .arc-dialog {--arc-bg:light-dark(#f5f5f5,#25272a);--arc-fg:light-dark(#23262b,#edf0f4);--arc-muted:light-dark(#565c65,#adb5bf);--arc-border:light-dark(#c8cdd3,#535a64);--arc-input:light-dark(#fff,#1c1f23);--arc-ink:light-dark(#176f57,#77d8b2);--arc-guide:light-dark(#949ca6,#777f8a);background:var(--arc-bg);color:var(--arc-fg);border:1px solid var(--arc-border);border-radius:8px;font:14px/1.45 system-ui,sans-serif;overflow:hidden;}
+#arc-properties-concept header {padding:14px 18px;border-bottom:1px solid var(--arc-border);display:flex;flex-wrap:wrap;gap:5px 20px;align-items:center;}
+#arc-properties-concept strong {font-weight:500;}
+#arc-properties-concept header span {color:var(--arc-muted);font-size:12px;}
+#arc-properties-concept .arc-layout {display:grid;grid-template-columns:minmax(220px,0.9fr) minmax(260px,1.1fr);gap:24px;padding:18px;}
+#arc-properties-concept .arc-fields {display:flex;flex-direction:column;gap:12px;min-width:0;}
+#arc-properties-concept label {display:flex;flex-direction:column;gap:4px;}
+#arc-properties-concept .arc-pair {display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+#arc-properties-concept input,#arc-properties-concept select,#arc-properties-concept button {box-sizing:border-box;min-width:0;max-width:100%;font:inherit;color:var(--arc-fg);background:var(--arc-input);border:1px solid var(--arc-border);border-radius:4px;padding:7px 9px;}
+#arc-properties-concept input {width:100%;font-variant-numeric:tabular-nums;}
+#arc-properties-concept .arc-presets {display:flex;gap:8px;}
+#arc-properties-concept button {flex:1;}
+#arc-properties-concept button:hover {background:var(--arc-bg);}
+#arc-properties-concept .arc-preview {min-width:0;display:flex;flex-direction:column;justify-content:center;gap:12px;}
+#arc-properties-concept .arc-drawing {display:block;width:100%;height:270px;background:var(--arc-input);border:1px solid var(--arc-border);border-radius:4px;box-sizing:border-box;}
+#arc-properties-concept .arc-drawing text {fill:var(--arc-fg);font:13px system-ui,sans-serif;}
+#arc-properties-concept .arc-caption {font-size:12px;color:var(--arc-muted);}
+#arc-properties-concept .arc-values {font-variant-numeric:tabular-nums;white-space:pre-line;}
+#arc-properties-concept .arc-error {color:light-dark(#a42028,#ffacaf);}
+#arc-properties-concept footer {padding:12px 18px;border-top:1px solid var(--arc-border);color:var(--arc-muted);font-size:12px;}
+@media(max-width:580px){#arc-properties-concept .arc-layout{grid-template-columns:1fr;gap:16px;}#arc-properties-concept .arc-drawing{height:260px;}}
+@media(pointer:coarse){#arc-properties-concept input,#arc-properties-concept select,#arc-properties-concept button{min-height:44px;font-size:16px;}}
+</style>
+<script>
+(() => {
+  const root = document.getElementById('arc-properties-concept');
+  const form = root.querySelector('form');
+  const svg = root.querySelector('svg');
+  const result = root.querySelector('output');
+  const error = root.querySelector('.arc-error');
+  const names = ['cx','cy','radius','start','sweep','direction'];
+  const number = x => new Intl.NumberFormat('ru-RU',{maximumFractionDigits:3}).format(Math.abs(x)<0.0005?0:x);
+  function read() { return Object.fromEntries(names.map(n=>[n,form.elements[n].valueAsNumber ?? Number(form.elements[n].value)])); }
+  function render() {
+    const p = read();
+    const valid = Object.values(p).every(Number.isFinite) && p.radius>0 && p.sweep>0 && p.sweep<360;
+    error.hidden=valid;
+    if(!valid){error.textContent='Радиус должен быть больше 0; размах — больше 0° и меньше 360°.';return;}
+    const angle=p.start*Math.PI/180, delta=p.direction*p.sweep*Math.PI/180;
+    const a=[Math.cos(angle),Math.sin(angle)], b=[Math.cos(angle+delta),Math.sin(angle+delta)];
+    const w=Math.max(240,svg.clientWidth),h=svg.clientHeight||270,c=[w/2,h/2],r=Math.min(w,h)/2-38;
+    const point=v=>[c[0]+r*v[0],c[1]-r*v[1]];
+    const A=point(a),B=point(b), ns='http://www.w3.org/2000/svg';
+    svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
+    svg.replaceChildren();
+    function add(tag,attrs,text){const el=document.createElementNS(ns,tag);Object.entries(attrs).forEach(([k,v])=>el.setAttribute(k,v));if(text!==undefined)el.textContent=text;svg.append(el);return el;}
+    add('title',{},`Радиус ${number(p.radius)} мм, размах ${number(p.sweep)} градусов`);
+    add('circle',{cx:c[0],cy:c[1],r,fill:'none',stroke:'var(--arc-guide)','stroke-dasharray':'3 5','stroke-width':1});
+    add('path',{d:`M ${A} L ${c} L ${B}`,fill:'none',stroke:'var(--arc-guide)','stroke-width':1});
+    add('line',{x1:c[0],y1:c[1],x2:c[0]+r+15,y2:c[1],stroke:'var(--arc-guide)','stroke-width':1});
+    add('path',{d:`M ${A} A ${r} ${r} 0 ${p.sweep>180?1:0} ${p.direction===1?0:1} ${B}`,fill:'none',stroke:'var(--arc-ink)','stroke-width':4,'stroke-linecap':'round'});
+    const near=Math.hypot(A[0]-B[0],A[1]-B[1])<30;
+    [[A,near?'A / B':'A'],[B,near?'':'B'],[c,'C']].forEach(([v,label])=>{add('circle',{cx:v[0],cy:v[1],r:4,fill:'var(--arc-input)',stroke:'var(--arc-ink)','stroke-width':2});if(label)add('text',{x:v[0]+9,y:v[1]-10},label);});
+    add('text',{x:10,y:h-12},`R ${number(p.radius)} мм · ${number(p.sweep)}°`);
+    const coordinate=v=>`X ${number(p.cx+p.radius*v[0])}; Y ${number(p.cy-p.radius*v[1])} мм`;
+    result.textContent=`A: ${coordinate(a)}\nB: ${coordinate(b)}\nДлина дуги: ${number(p.radius*Math.abs(delta))} мм`;
+  }
+  function save(){if(!error.hidden)return;const api=window.openai;if(api?.setWidgetState)api.setWidgetState({modelContent:{arcConcept:read()},privateContent:null}).catch(()=>{});}
+  function restore(state){const p=state?.modelContent?.arcConcept;if(!p)return;names.forEach(n=>{if(Number.isFinite(p[n]))form.elements[n].value=p[n];});}
+  restore(window.openai?.widgetState);
+  form.addEventListener('input',()=>{render();save();});
+  root.querySelectorAll('[data-sweep]').forEach(button=>button.addEventListener('click',()=>{form.elements.sweep.value=button.dataset.sweep;render();save();}));
+  window.addEventListener('openai:set_globals',event=>{restore(event.detail?.globals?.widgetState);render();});
+  new ResizeObserver(render).observe(svg);
+  render();
+})();
+</script>
