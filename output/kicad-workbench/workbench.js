@@ -1,10 +1,17 @@
-(() => {
+(async () => {
   'use strict';
   const $ = id => document.getElementById(id);
   const {layers, initial, obj} = WorkbenchDraw;
   const workspace = WorkbenchProjects;
   const samplePanels = WorkbenchSamplePanels;
-  const restored = workspace.restore();
+  let core, connectionError;
+  try {
+    core = await WorkbenchCore.connect();
+  } catch (error) {
+    connectionError = error;
+  }
+  const standalone = !core && !connectionError;
+  const restored = standalone ? workspace.restore() : null;
   const projects = new Map(), docs = Object.create(null);
   function mountProject(project) {
     const documents = workspace.documents(project);
@@ -16,7 +23,7 @@
     for (const doc of documents)
       docs[doc.id] = doc;
   }
-  for (const project of restored?.projects ?? workspace.examples.slice(0, 2))
+  for (const project of restored?.projects ?? (standalone ? workspace.examples.slice(0, 2) : []))
     mountProject(project);
   const app = $('app'), pop = $('popup'), dialog = $('dialog');
   const icons = root => WorkbenchIcons.mount(root || document);
@@ -51,6 +58,9 @@
     schRes: 'Резистор',
     schCap: 'Конденсатор',
     schLed: 'Светодиод',
+    schDiode: 'Диод',
+    diodeTab: 'Футпринт',
+    diodeSot: 'Футпринт',
     schCrystal: 'Кварцевый резонатор',
     symbolBody: 'Символ',
     pad: 'Контактная площадка',
@@ -81,6 +91,7 @@
       selected: model.items[0]?.id || null,
       view: {zoom: 1, dx: 0, dy: 0},
       visible: new Set((d.kind === 'fp' ? fpLayers : layers).map(l => l[0])),
+      grid: true,
       layer: 'F.Cu'
     };
   }
@@ -88,18 +99,29 @@
       Array.isArray(restored?.tabs) ? restored.tabs : ['power', 'board', 'symbol', 'footprint'];
   let openIds = [...new Set(initialTabs)].filter(id => docs[id]);
   let active =
-      openIds.includes(restored?.active) ? restored.active : (restored ? openIds[0] : 'board') || null;
+      openIds.includes(restored?.active) ? restored.active : (openIds.includes('board') && !restored ? 'board' : openIds[0]) || null;
   let leftOn = innerWidth > 760, rightOn = innerWidth > 980, mode = 'files', outlineOpen = true;
-  let groupOrder = 0, pendingPart = null;
+  let pendingPart = null, propertyScope = 'auto';
+  const sideOf = {files: 'left', library: 'left', appearance: 'left', nets: 'left', properties: 'right'};
+  const dock = {left: 'files', right: 'properties'};
+  const otherSide = side => side === 'left' ? 'right' : 'left';
+  const sideOpen = side => side === 'left' ? leftOn : rightOn;
+  for (const panel of document.querySelectorAll('[data-panel]')) {
+    const header = panel.querySelector('.panel-head');
+    header.insertAdjacentHTML('beforeend', '<span class="dock-actions"><button class="icon-button" data-move-panel ' +
+      'aria-label="Перенести панель на другую сторону" title="Перенести на другую сторону">' + icon('panelRight') +
+      '</button><button class="icon-button" data-hide-panel aria-label="Скрыть панель" title="Скрыть панель">' +
+      icon('close') + '</button></span>');
+  }
   const netChoices = new Map();
-  let grid = true, gridStep = .5, tool = 'select', menuAnchor = null, noticeTimer;
+  let gridStep = .5, tool = 'select', menuAnchor = null, noticeTimer;
   const folded = new Set(Array.isArray(restored?.folded) ? restored.folded : ['sensor']);
   const searchFolded = new Set();
-  const remember = () => workspace.persist(projects.values(), openIds, active, folded);
+  const remember = () => standalone && workspace.persist(projects.values(), openIds, active, folded);
   const session = () => sessionFor(active);
   const state = () => {
     const s = session();
-    return s && {...s, id: docs[active].scene, kind: docs[active].kind, grid, gridStep, tool};
+    return s && {...s, id: docs[active].scene, kind: docs[active].kind, gridStep, tool};
   };
   const activeProject = () => projects.get(docs[active]?.projectId);
   const relatedDoc = kind => activeProject()?.documents.find(d => d.kind === kind && !d.parentSheet);
@@ -203,7 +225,7 @@
       row.querySelector('.ref').textContent = p.ref;
       row.querySelector('.item-value').textContent = p.value;
     }
-    $('inspector-body').querySelector('.selection-card strong').textContent = p.ref;
+    renderScopeTitle(p);
     updateSaveStatus();
     icons($('save-status'));
     view.paint();
@@ -243,6 +265,7 @@
     if (!openIds.includes(id))
       openIds.push(id);
     active = id;
+    propertyScope = 'auto';
     folded.delete(docs[id].projectId);
     folded.delete(docs[id].projectId + ':' + docs[id].group);
     if (docs[id].parentSheet)
@@ -254,7 +277,7 @@
     view.cancel();
     coords(null);
     if (innerWidth <= 760)
-      leftOn = false;
+      leftOn = rightOn = false;
     remember();
     render();
     $('tabs').querySelector('[aria-selected=true]')?.scrollIntoView({
@@ -336,6 +359,7 @@
     if (!active)
       return;
     session().selected = id;
+    propertyScope = 'auto';
     renderInspector();
     renderOutline();
     view.paint();
@@ -344,6 +368,7 @@
     if (!session())
       return;
     tool = next;
+    propertyScope = 'auto';
     pendingPart = part;
     view.cancel();
     renderTools();
@@ -379,37 +404,61 @@
     edit(model => model.items.push(placed));
     setTool('select');
   }
+  const renderLibrary = WorkbenchLibrary.mount($('library-body'), {
+    h, icon, icons, target: () => canPlacePart() ? docs[active].kind : null,
+    place(part) {
+      setTool('place', part);
+      if (innerWidth <= 760) toggleSide(sideOf.library, false);
+      $('drawing').focus();
+    }
+  });
   function layout() {
-    app.classList.toggle('left-off', !leftOn);
-    app.classList.toggle('right-off', !rightOn);
-    $('left-toggle').setAttribute('aria-expanded', leftOn);
-    $('right-toggle').setAttribute('aria-expanded', rightOn);
-    document.querySelectorAll('.rail-btn[data-mode]').forEach(b => {
-      const on = leftOn && b.dataset.mode === mode;
-      b.classList.toggle('selected', on);
-      b.setAttribute('aria-pressed', on);
+    app.classList.toggle('left-off', !leftOn || !dock.left);
+    app.classList.toggle('right-off', !rightOn || !dock.right);
+    for (const [key, side] of Object.entries(sideOf)) {
+      const panel = document.querySelector('[data-panel="' + key + '"]');
+      panel.dataset.side = side;
+      panel.hidden = !sideOpen(side) || dock[side] !== key;
+    }
+    for (const side of ['left', 'right']) {
+      const button = $(side + '-toggle');
+      button.setAttribute('aria-expanded', Boolean(dock[side] && sideOpen(side)));
+      button.disabled = !dock[side];
+    }
+    document.querySelectorAll('.rail-btn[data-mode]').forEach(button => {
+      const tab = button.dataset.mode, key = tab === 'search' ? 'files' : tab;
+      const on = dock[sideOf[key]] === key && sideOpen(sideOf[key]) && (key !== 'files' || tab === mode);
+      button.classList.toggle('selected', on);
+      button.setAttribute('aria-pressed', on);
     });
     view.paint();
   }
   function toggleSide(side, force) {
+    const open = force ?? !sideOpen(side);
     if (side === 'left') {
-      leftOn = force ?? !leftOn;
-      if (leftOn && innerWidth <= 760)
-        rightOn = false;
+      leftOn = open;
+      if (open && innerWidth <= 760) rightOn = false;
     } else {
-      rightOn = force ?? !rightOn;
-      if (rightOn && innerWidth <= 760)
-        leftOn = false;
+      rightOn = open;
+      if (open && innerWidth <= 760) leftOn = false;
     }
     layout();
   }
-  function explore(next) {
-    const toggle = leftOn && mode === next;
-    mode = next;
-    toggleSide('left', !toggle);
-    renderTree();
-    if (leftOn && mode === 'search')
-      $('file-search').focus();
+  function explore(next, force) {
+    const key = next === 'search' ? 'files' : next, side = sideOf[key];
+    const toggle = dock[side] === key && sideOpen(side) && (key !== 'files' || mode === next);
+    if (key === 'files') mode = next;
+    dock[side] = key;
+    toggleSide(side, force ?? !toggle);
+    if (key === 'files') renderTree();
+    if (next === 'search' && sideOpen(side)) $('file-search').focus();
+  }
+  function movePanel(key) {
+    const from = sideOf[key], to = otherSide(from);
+    sideOf[key] = to;
+    dock[from] = Object.keys(sideOf).find(panel => sideOf[panel] === from) || null;
+    dock[to] = key;
+    toggleSide(to, true);
   }
   function fileButton(project, d) {
     return '<button data-doc="' + h(d.id) + '" title="' + h(project.name + ' / ' + d.path) +
@@ -449,19 +498,8 @@
     return html || '<p class="tree-empty">Нет схем, плат или библиотек</p>';
   }
   function renderTree() {
-    $('explorer-title').textContent =
-        {files: 'Проводник', search: 'Поиск', library: 'Библиотека', nets: 'Цепи'}[mode];
+    $('explorer-title').textContent = mode === 'search' ? 'Поиск' : 'Проводник';
     $('search-row').hidden = mode !== 'search';
-    const sample = mode === 'library' || mode === 'nets';
-    document.querySelector('.workspace-head').hidden = sample;
-    document.querySelector('.outline').hidden = sample;
-    if (sample) {
-      const tree = $('file-tree'), project = activeProject();
-      tree.innerHTML = mode === 'library' ? samplePanels.library(groupOrder, folded, canPlacePart(), h, icon) :
-          samplePanels.nets(docs[active], project, netChoices.get(project?.id), sessionFor, h, icon, num);
-      icons(tree);
-      return;
-    }
     $('project-count').textContent = projects.size;
     const query = mode === 'search' ? $('file-search').value.trim().toLocaleLowerCase() : '';
     let html = '';
@@ -573,19 +611,38 @@
             .join('');
     icons($('canvas-tools'));
   }
+  function selectionTitle(p) {
+    return (itemTypes[p.shape] || 'Объект') + ' ' + p.ref;
+  }
+  function renderScopeTitle(p) {
+    const option = $('inspector-body').querySelector('option[value="selection"]');
+    if (option) option.textContent = selectionTitle(p);
+  }
   function renderInspector() {
-    const el = $('inspector-body'), p = selected();
-    if (!active) {
+    const el = $('inspector-body'), p = selected(), doc = docs[active];
+    if (!doc) {
       el.innerHTML = '<p class="helper">Откройте документ проекта.</p>';
       return;
     }
-    const kind = docs[active].kind;
-    if (!docs[active].scene) {
-      const d = docs[active], project = activeProject();
-      el.innerHTML =
-          '<section class="prop-section"><h3 class="prop-heading">Документ</h3><dl class="file-info">' +
-          '<dt>Проект</dt><dd>' + h(project.name) + '</dd><dt>Файл проекта</dt><dd>' +
-          h(project.manifest) + '</dd><dt>Путь к файлу</dt><dd>' + h(d.path) + '</dd></dl></section>';
+    const kind = doc.kind, project = activeProject(), scopes = {document: doc.name};
+    if (p) scopes.selection = selectionTitle(p);
+    if (['line', 'via', 'place'].includes(tool) && session()) scopes.command = toolName();
+    const scope = Object.hasOwn(scopes, propertyScope) ? propertyScope :
+        scopes.command ? 'command' : scopes.selection ? 'selection' : 'document';
+    const header = '<div class="prop-context"><select aria-label="Контекст свойств" id="property-scope">' +
+        Object.entries(scopes).map(([id, name]) => '<option value="' + id + '"' +
+          (scope === id ? ' selected' : '') + '>' + h(name) + '</option>').join('') + '</select></div>';
+    if (scope === 'document') {
+      el.innerHTML = header + '<dl class="file-info prop-section"><dt>Проект</dt><dd>' + h(project.name) +
+          '</dd><dt>Редактор</dt><dd>' + h(titles[kind]) + '</dd><dt>Путь</dt><dd>' + h(doc.path) + '</dd></dl>';
+      return;
+    }
+    if (scope === 'command') {
+      const layer = metal() && ['via', 'line'].includes(tool) ?
+        '<button class="sample-link" data-action="work-layer">Рабочий слой · ' + h(session().layer) + '</button>' : '';
+      el.innerHTML = header + '<section class="prop-section"><div class="doc-meta">' + h(doc.name) + '</div>' +
+        layer + (pendingPart ? '<div class="doc-meta">' + h(pendingPart.id) + '</div>' : '') +
+        '<p class="helper">' + (tool === 'line' ? 'Укажите начальную точку.' : 'Укажите точку размещения.') + '</p></section>';
       return;
     }
     const field = (key, title) => '<label class="prop-label">' + title +
@@ -595,34 +652,31 @@
         '</span><span class="field"><input class="prop-input" type="number" step="' +
         (factor === 1 ? '1' : '.1') + '" data-prop="' + key + '" aria-label="' + title + '" value="' +
         Number((p[key] / factor).toFixed(3)) + '"><em>' + unit + '</em></span></label>';
-    let html = p ? '<div class="selection-card"><span class="selection-icon">' +
-            fileIcon(kind === 'board' ? 'sym' : kind) + '</span><div><strong>' + h(p.ref) +
-            '</strong><small>' + h(itemTypes[p.shape] || 'Объект') + '</small></div></div>' :
-                   '';
-    if (p) {
-      html += '<section class="prop-section"><h3 class="prop-heading">Свойства</h3>' +
+    const html = header + '<section class="prop-section"><h3 class="prop-heading">Свойства</h3>' +
           field('ref', p.shape === 'pad' ? 'Номер площадки' : 'Обозначение') +
           field('value', 'Значение') +
           (p.libraryId ? '<dl class="file-info"><dt>Библиотека</dt><dd>' + h(p.libraryId) + '</dd>' +
                (p.footprint ? '<dt>Футпринт</dt><dd>' + h(p.footprint) + '</dd>' : '') + '</dl>' : '') +
-          '</section>';
-      html +=
+          '</section>' +
           '<section class="prop-section"><h3 class="prop-heading">Положение</h3><div class="prop-pair">' +
           numeric('x', 'X', 'мм', 10) + numeric('y', 'Y', 'мм', 10) +
           '</div><label class="prop-inline">Поворот<span class="field"><input aria-label="Поворот" class="prop-input" type="number" step="1" data-prop="angle" value="' +
           p.angle + '"><em>°</em></span></label></section>';
+    el.innerHTML = html;
+    icons(el);
+  }
+  function renderAppearance() {
+    const el = $('appearance-body'), doc = docs[active], current = session();
+    if (!current) {
+      el.innerHTML = '<p class="helper">' + (doc ? 'Параметры видимости появятся при подключении движка KiCad.' :
+        'Откройте документ проекта.') + '</p>';
+      return;
     }
-    html += '<section class="prop-section"><h3 class="prop-heading">Документ</h3><div class="doc-meta">' +
-        fileIcon(kind) + h(docs[active].name) + '</div></section>' +
-        '<section class="prop-section"><h3 class="prop-heading">Команда</h3>' +
-        '<div class="doc-meta">' + h(toolName()) + '</div>' +
-        (metal() && (tool === 'line' || tool === 'via') ?
-             '<button class="prop-inline sample-link" data-action="work-layer">Слой · ' +
-             h(session().layer) + '</button>' : '') + '</section>' +
-        '<section class="prop-section"><h3 class="prop-heading">Внешний вид</h3>' +
-        '<button class="layer-row" data-action="grid" aria-pressed="' + grid + '"><span>Сетка</span>' +
-        icon(grid ? 'eye' : 'eyeOff') + '</button>';
-    if (metal())
+    let html = '<section class="prop-section"><h3 class="prop-heading">' + h(titles[doc.kind]) +
+        '</h3><button class="layer-row" data-action="grid" aria-pressed="' + current.grid +
+        '"><span>Сетка</span>' + icon(current.grid ? 'eye' : 'eyeOff') + '</button>';
+    if (metal()) {
+      html += '<button class="sample-link" data-action="work-layer">Рабочий слой · ' + h(current.layer) + '</button>';
       html += currentLayers()
               .map(([id, name, color]) => {
                 const on = session().visible.has(id);
@@ -633,6 +687,7 @@
                     icon(on ? 'eye' : 'eyeOff') + '</button>';
               })
               .join('');
+    }
     el.innerHTML = html + '</section>';
     icons(el);
   }
@@ -656,15 +711,27 @@
       p[key] = value;
     }, true);
   }
+  function renderNets() {
+    const project = activeProject(), el = $('nets-body');
+    el.innerHTML = samplePanels.nets(docs[active], project, netChoices.get(project?.id), sessionFor, h, icon, num);
+    icons(el);
+  }
   function render() {
     renderTabs();
     renderTree();
     renderOutline();
     renderInspector();
+    renderAppearance();
+    renderLibrary();
+    renderNets();
     renderMenus();
     layout();
     const project = activeProject(), s = session();
     $('status-project-name').textContent = project?.name || 'Рабочая область';
+    const viewer = $('project-viewer');
+    viewer.hidden = !project?.viewer;
+    if (project?.viewer) viewer.href = project.viewer;
+    else viewer.removeAttribute('href');
     $('stage').hidden = !s;
     $('file-preview').hidden = !active || !!s;
     $('grid-status').hidden = !s;
@@ -713,8 +780,12 @@
     redo: ['Повторить', 'Ctrl+Shift+Z'],
     rotate: ['Повернуть на 90°', 'R'],
     remove: ['Удалить объект', 'Del'],
-    left: ['Проводник', 'Ctrl+B'],
-    right: ['Свойства', 'Ctrl+Alt+B'],
+    left: ['Левая панель', 'Ctrl+B'],
+    right: ['Правая панель', 'Ctrl+Alt+B'],
+    files: ['Проводник', ''],
+    library: ['Библиотека', ''],
+    appearance: ['Внешний вид', ''],
+    'show-properties': ['Свойства', ''],
     nets: ['Цепи', ''],
     fit: ['Показать целиком', 'Home'],
     'zoom-in': ['Увеличить', '+'],
@@ -739,7 +810,7 @@
     const menus = {
       'Файл': ['open-project', 'open', 'save', null, 'close', 'close-project'],
       'Правка': ['undo', 'redo', null, 'rotate', 'remove'],
-      'Вид': ['left', 'right', 'nets', null, 'grid', 'grid-options', null, 'zoom-in', 'zoom-out', 'fit'],
+      'Вид': ['files', 'library', 'show-properties', 'appearance', 'nets', null, 'left', 'right', null, 'grid', 'grid-options', null, 'zoom-in', 'zoom-out', 'fit'],
       'Разместить': kind === 'sch' ? ['place', 'line'] : ['place']
     };
     if (kind === 'board')
@@ -771,7 +842,7 @@
       return !!session()?.redo.length;
     if (['remove', 'rotate', 'properties'].includes(action))
       return !!selected();
-    if (['save', 'fit', 'zoom-in', 'zoom-out', 'place', 'line', 'via', 'measure'].includes(action))
+    if (['save', 'grid', 'grid-options', 'preferences', 'fit', 'zoom-in', 'zoom-out', 'place', 'line', 'via', 'measure'].includes(action))
       return !!session();
     return true;
   }
@@ -831,9 +902,10 @@
           if (!id)
             return null;
           const [label, key] = titleOf(id);
+          const panel = id === 'show-properties' ? 'properties' : id;
           const check =
-              (id === 'left' && leftOn) || (id === 'right' && rightOn) || (id === 'grid' && grid) ||
-              (id === 'nets' && leftOn && mode === 'nets');
+              (id === 'left' && leftOn) || (id === 'right' && rightOn) || (id === 'grid' && session()?.grid) ||
+              (Object.hasOwn(sideOf, panel) && dock[sideOf[panel]] === panel && sideOpen(sideOf[panel]));
           return {id, name: (check ? '✓  ' : '') + label, hint: key, disabled: !enabled(id)};
         }),
         r => run(r.id));
@@ -922,14 +994,63 @@
       remember();
       render();
     }
-    toggleSide('left', true);
+    explore('files', true);
     const node = $('file-tree').querySelector('[data-project="' + root.id + '"]');
     node?.focus({preventScroll: true});
     node?.scrollIntoView({block: 'nearest'});
   }
+  function loadSiteCatalog(host) {
+    const controller = new AbortController();
+    dialog.addEventListener('close', () => controller.abort(), {once: true});
+    const live = () => dialog.open && host.isConnected && !controller.signal.aborted;
+    const fail = error => {
+      if (!live()) return;
+      host.innerHTML = '<p class="helper" role="alert">' + h(error.message) +
+          '</p><button class="sample-link" data-retry>Повторить</button>';
+      host.querySelector('[data-retry]').onclick = load;
+    };
+    async function load() {
+      host.innerHTML = '<p class="helper" role="status">Загрузка каталога…</p>';
+      try {
+        if (!core) core = await WorkbenchCore.connect();
+        if (!core) throw new Error('Каталог EDA Core не настроен.');
+        const rows = await core.catalog(controller.signal);
+        if (!live()) return;
+        host.innerHTML = '<input class="dialog-query" type="search" aria-label="Поиск в каталоге" placeholder="Найти проект…">' +
+            '<div class="site-projects pick-list"></div>';
+        const input = host.querySelector('input'), list = host.querySelector('.site-projects');
+        const filter = () => {
+          const q = input.value.trim().toLocaleLowerCase();
+          list.innerHTML = rows.filter(r => (r.name + ' ' + r.hint).toLocaleLowerCase().includes(q)).map(r =>
+            '<button class="pick-row" data-source="' + r.id + '">' + icon('project') + '<span>' +
+            h(r.name) + '</span><small>' + h(r.hint) + '</small></button>').join('') +
+            (rows.length ? '' : '<p class="helper">Нет доступных проектов</p>');
+          if (!list.children.length) list.textContent = 'Совпадений нет';
+          icons(list);
+        };
+        input.oninput = filter;
+        input.onkeydown = e => { if (e.key === 'Enter') list.querySelector('button')?.click(); };
+        filter();
+        list.onclick = async e => {
+          const row = e.target.closest('[data-source]');
+          if (!row) return;
+          host.innerHTML = '<p class="helper" role="status">Загрузка состава проекта…</p>';
+          try {
+            const project = await core.open(Number(row.dataset.source), controller.signal);
+            if (live()) {
+              dialog.close();
+              revealProject(project);
+            }
+          } catch (error) { fail(error); }
+        };
+      } catch (error) { fail(error); }
+    }
+    load();
+  }
   function chooseProject() {
     showDialog(
         'Открыть проект',
+        (standalone ? '' : '<div class="prop-heading grid-heading">Проекты EDA Core</div><div id="site-catalog"></div>') +
         '<button class="folder-choice" data-folder>' + icon('folderPlus') +
             '<span><strong>Выбрать папку…</strong><small>Папка проекта KiCad с файлом .kicad_pro</small></span></button>' +
             '<p id="folder-feedback" class="helper" role="status" hidden></p>' +
@@ -940,6 +1061,7 @@
                         icon('project') + '<span>' + h(project.name) + '</span><small>' +
                         (projects.has(project.id) ? 'Открыт' : '') + '</small></button>')
                 .join(''));
+    if (!standalone) loadSiteCatalog($('site-catalog'));
     $('dialog-content').onclick = e => {
       if (e.target.closest('[data-folder]')) {
         $('project-folder').click();
@@ -994,7 +1116,7 @@
   function gridOptions() {
     showDialog(
         'Настройки вида',
-        '<button class="pick-row" data-grid-toggle>Сетка<small>' + (grid ? 'Включена' : 'Выключена') +
+        '<button class="pick-row" data-grid-toggle>Сетка<small>' + (session().grid ? 'Включена' : 'Выключена') +
             '</small></button><div class="prop-heading grid-heading">Шаг сетки</div>' +
             [.25, .5, 1, 2.5]
                 .map(
@@ -1006,7 +1128,7 @@
       if (!toggle && !step)
         return;
       if (toggle)
-        grid = !grid;
+        session().grid = !session().grid;
       else
         gridStep = Number(step.dataset.step);
       dialog.close();
@@ -1017,8 +1139,12 @@
     if (!enabled(action))
       return;
     switch (action) {
+      case 'library':
+      case 'appearance':
+      case 'files':
+      case 'show-properties':
       case 'nets':
-        explore('nets');
+        explore(action === 'show-properties' ? 'properties' : action);
         break;
       case 'work-layer':
         $('layer-pick').click();
@@ -1060,7 +1186,7 @@
         toggleSide(action);
         break;
       case 'grid':
-        grid = !grid;
+        session().grid = !session().grid;
         render();
         break;
       case 'grid-options':
@@ -1081,7 +1207,9 @@
         setTool(action);
         break;
       case 'properties':
-        toggleSide('right', true);
+        propertyScope = 'selection';
+        renderInspector();
+        explore('properties', true);
         $('inspector-body').querySelector('input')?.focus();
         break;
       case 'commands':
@@ -1138,6 +1266,12 @@
       run(b.dataset.action);
       return;
     }
+    if (b.hasAttribute('data-move-panel') || b.hasAttribute('data-hide-panel')) {
+      const key = b.closest('[data-panel]').dataset.panel;
+      if (b.hasAttribute('data-move-panel')) movePanel(key);
+      else toggleSide(sideOf[key], false);
+      return;
+    }
     if (b.dataset.mode) {
       explore(b.dataset.mode);
       return;
@@ -1146,23 +1280,14 @@
       const example = workspace.examples.find(project => project.nets);
       if (!projects.has(example.id))
         mountProject(example);
-      mode = 'nets';
       openDoc(projects.get(example.id).documents.find(doc => doc.kind === 'board').id);
-      toggleSide('left', true);
+      explore('nets', true);
       return;
     }
     if (b.dataset.netDoc) {
       openDoc(b.dataset.netDoc);
       if (b.dataset.pinItem)
         selectItem(b.dataset.pinItem);
-      return;
-    }
-    if (b.dataset.part && canPlacePart()) {
-      const part = samplePanels.parts.find(p => p.id === b.dataset.part);
-      setTool('place', part);
-      if (innerWidth <= 760)
-        toggleSide('left', false);
-      $('drawing').focus();
       return;
     }
     if (b.dataset.doc) {
@@ -1208,7 +1333,7 @@
         v.delete(k);
       else
         v.add(k);
-      renderInspector();
+      renderAppearance();
       view.paint();
       return;
     }
@@ -1243,25 +1368,14 @@
     searchFolded.clear();
     renderTree();
   });
-  $('file-tree').addEventListener('change', e => {
-    if (e.target.id === 'library-order')
-      groupOrder = e.target.selectedIndex;
-    else if (e.target.id === 'sample-net')
+  $('nets-body').addEventListener('change', e => {
+    if (e.target.id === 'sample-net') {
       netChoices.set(activeProject().id, e.target.value);
-    else
-      return;
-    const id = e.target.id;
-    renderTree();
-    $(id).focus();
-  });
-  const partType = 'application/x-kicad-workbench-part';
-  $('file-tree').addEventListener('dragstart', e => {
-    const part = e.target.closest('button[data-part]');
-    if (part && canPlacePart()) {
-      e.dataTransfer.setData(partType, part.dataset.part);
-      e.dataTransfer.effectAllowed = 'copy';
+      renderNets();
+      $('sample-net').focus();
     }
   });
+  const partType = 'application/x-kicad-workbench-part';
   $('drawing').addEventListener('dragover', e => {
     if (canPlacePart() && e.dataTransfer.types.includes(partType)) {
       e.preventDefault();
@@ -1270,8 +1384,8 @@
   });
   $('drawing').addEventListener('drop', e => {
     const id = e.dataTransfer.getData(partType);
-    const part = samplePanels.parts.find(p => p.id === id);
-    if (canPlacePart() && part) {
+    const part = WorkbenchLibrary.parts.find(p => p.id === id);
+    if (canPlacePart() && part?.[docs[active].kind]) {
       e.preventDefault();
       placeItem('place', view.snapped(view.world(view.local(e))), part);
     }
@@ -1282,7 +1396,11 @@
       openMenu(b.dataset.menu, b);
   });
   $('inspector-body').addEventListener('change', e => {
-    if (e.target.matches('[data-prop]'))
+    if (e.target.id === 'property-scope') {
+      propertyScope = e.target.value;
+      renderInspector();
+      $('property-scope').focus();
+    } else if (e.target.matches('[data-prop]'))
       editProperty(e.target);
   });
   $('tabs').addEventListener('auxclick', e => {
@@ -1406,10 +1524,8 @@
     view.paint();
   });
   function openLinkedPanel() {
-    if (location.hash === '#nets') {
-      mode = 'nets';
-      toggleSide('left', true);
-    }
+    const key = location.hash.slice(1);
+    if (Object.hasOwn(sideOf, key)) explore(key, true);
     render();
   }
   window.addEventListener('hashchange', openLinkedPanel);

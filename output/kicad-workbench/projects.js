@@ -152,5 +152,5 @@ window.WorkbenchProjects = (() => {
     } catch { /* The open workspace is also usable in memory. */
     }
   }
-  return {examples, documents, fromDirectory, dirname, restore, persist};
+  return {examples, documents, fromDirectory, dirname, kindOf, restore, persist};
 })();

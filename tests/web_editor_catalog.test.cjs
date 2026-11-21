@@ -1,0 +1,71 @@
+/* Run with node --test tests/web_editor_catalog.test.cjs. No runtime dependencies. */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+function client(routes, protocol = 'https:') {
+  const calls = [];
+  const scope = vm.createContext({
+    URL, window: {}, WorkbenchDraw: {docs: {}}, location: {protocol, origin: 'https://site.example'},
+    async fetch(url, options) {
+      calls.push({url, options});
+      const result = routes[url];
+      assert.ok(result, 'Unexpected fetch ' + url);
+      return {ok: !result.status, status: result.status || 200, redirected: result.redirected,
+        headers: {get: () => 'application/json'}, json: async () => result};
+    }
+  });
+  function load(filename) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../output/kicad-workbench', filename), 'utf8'), scope);
+  }
+  load('projects.js');
+  scope.WorkbenchProjects = scope.window.WorkbenchProjects;
+  load('eda-core.js');
+  return {connect: scope.window.WorkbenchCore.connect, projects: scope.WorkbenchProjects, calls};
+}
+const config = {catalog: '/kicad/api/workspaces', files: '/kicad/api/workspaces/0/files', viewer: '/kicad/workspaces/0/viewer'};
+
+test('standalone and file mode need no catalog', async () => {
+  const file = client({}, 'file:');
+  assert.equal(await file.connect(), null);
+  assert.equal(file.calls.length, 0);
+  assert.equal(await client({'site.json': {}}).connect(), null);
+});
+
+test('the same path in two workspaces opens two documents without sample geometry', async () => {
+  const data = {'site.json': config};
+  const children = [11, 22].map(id => ({node_type: 'project', source_id: id, name: 'Project ' + id}));
+  data[config.catalog] = {roots: [{node_type: 'root', name: 'Area', children}]};
+  for (const row of children) {
+    data[config.files.replace('/0/', '/' + row.source_id + '/')] = {
+      source: {id: row.source_id, name: row.name}, latest_snapshot: {id: 7},
+      files: ['main.kicad_pro', 'main.kicad_sch', 'main.kicad_pcb', 'lib/M.kicad_sym',
+        'lib/M.kicad_mod', 'main.kicad_sch', 'notes.md'].map(relative_path => ({relative_path}))
+    };
+  }
+  const ui = client(data), core = await ui.connect();
+  const rows = await core.catalog();
+  assert.deepEqual(Array.from(rows, row => row.hint), ['Area', 'Area']);
+  const ids = new Set();
+  for (const row of rows) {
+    const project = await core.open(row.id);
+    const docs = ui.projects.documents(project);
+    assert.deepEqual(Array.from(docs, doc => doc.kind), ['sch', 'board', 'sym', 'fp']);
+    assert.equal(project.viewer, '/kicad/workspaces/' + row.id + '/viewer');
+    assert.ok(docs.every(doc => !doc.scene));
+    for (const doc of docs) ids.add(doc.id);
+  }
+  assert.equal(ids.size, 8);
+  assert.ok(ui.calls.every(call => call.options.credentials === 'same-origin' && call.options.cache === 'no-store'));
+});
+
+test('cross-origin discovery and unreadable projects cannot supply documents', async () => {
+  await assert.rejects(client({'site.json': {...config, files: '//elsewhere.example/files'}}).connect());
+  const ui = client({'site.json': config, '/kicad/api/workspaces/11/files': {status: 403}});
+  const core = await ui.connect();
+  await assert.rejects(core.open(11), /Нет доступа/);
+  await assert.rejects(core.open(-1), /адрес/);
+  assert.equal(ui.calls.length, 2);
+});

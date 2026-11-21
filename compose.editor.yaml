@@ -1,0 +1,17 @@
+name: kicad-editor
+services:
+  kicad-editor:
+    build: ./output/kicad-workbench
+    image: ${KICAD_EDITOR_IMAGE:-eda-core/kicad-editor:dev}
+    ports:
+      - "127.0.0.1:${KICAD_EDITOR_PORT:-8097}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    develop:
+      watch:
+        - action: rebuild
+          path: ./output/kicad-workbench
+          ignore: ["*.png"]

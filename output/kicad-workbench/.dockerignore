@@ -1,0 +1,6 @@
+*
+!*.js
+!*.css
+!index.html
+!site.json
+!nginx.conf

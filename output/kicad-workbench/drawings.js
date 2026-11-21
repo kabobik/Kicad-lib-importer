@@ -267,6 +267,8 @@ window.WorkbenchDraw = (() => {
     res: [19, 9],
     cap: [17, 9],
     led: [16, 9],
+    diodeSot: [17, 16],
+    diodeTab: [30, 25],
     via: [9, 9],
     pad: [24, 8.5],
     regulator: [90, 68],
@@ -274,6 +276,7 @@ window.WorkbenchDraw = (() => {
     schCap: [22, 29],
     schRes: [22, 42],
     schLed: [24, 34],
+    schDiode: [24, 34],
     schCrystal: [38, 30],
     symbolBody: [156, 166],
     pin: [35, 12]
@@ -342,6 +345,16 @@ window.WorkbenchDraw = (() => {
             circle(c, x, y, 2.8, ink.hole);
           }
         silkText(strip ? 18 : h / 2 + 10);
+        break;
+      }
+      case 'diodeSot':
+      case 'diodeTab': {
+        const large = p.shape === 'diodeTab', w = large ? 22 : 11, h = large ? 18 : 10;
+        lead(-w / 2 - 3, -h / 2, 5, 4);
+        lead(-w / 2 - 3, h / 2 - 4, 5, 4);
+        lead(w / 2 - 1, large ? -8 : -2, large ? 7 : 4, large ? 16 : 4);
+        outline(w, h);
+        silkText(-h / 2 - 3);
         break;
       }
       case 'soic':
@@ -455,6 +468,7 @@ window.WorkbenchDraw = (() => {
         line(c, [[0, 12], [0, 20]], wire, w);
         name(11, -5);
         break;
+      case 'schDiode':
       case 'schLed':
         line(c, [[0, -16], [0, -7]], wire, w);
         line(c, [[-8, -7], [8, -7], [0, 6], [-8, -7]], col, w);
