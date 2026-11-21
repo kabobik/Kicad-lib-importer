@@ -1,6 +1,11 @@
 *
 !*.js
 !*.css
-!index.html
+!*.html
+!complex-hierarchy.zip
+!runtime.sha256
 !site.json
 !nginx.conf
+!native-notices.txt
+!gpl-3.txt
+!cc-by-sa-4.txt

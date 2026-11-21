@@ -1,81 +1,45 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>Рабочая область · KiCad</title>
-  <link rel="stylesheet" href="workbench.css">
-  <script defer src="icons.js"></script>
-  <script defer src="drawings.js"></script>
-  <script defer src="projects.js"></script>
-  <script defer src="eda-core.js"></script>
-  <script defer src="sample-panels.js"></script>
-  <script defer src="library.js"></script>
-  <script defer src="viewport.js"></script>
-  <script defer src="workbench.js"></script>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Редактор KiCad · EDA Core</title>
+  <link rel="stylesheet" href="native-workbench.css">
+  <script defer src="fflate.js"></script><script defer src="project-files.js"></script>
+  <script defer src="eda-core.js"></script><script defer src="native-workbench.js"></script>
 </head>
 <body>
-<div id="app">
-  <header class="menu-bar">
-    <div class="brand" aria-label="KiCad"><span class="brand-mark" data-icon="brand"></span><b>KiCad</b></div>
-    <button id="compact-menu" class="icon-button compact-menu" title="Главное меню" aria-label="Главное меню" data-icon="menu"></button>
-    <nav id="main-menu" aria-label="Главное меню"></nav>
-    <div class="top-controls">
-      <button class="command-button" data-action="commands" title="Палитра команд (Ctrl+K)">
-        <span data-icon="search"></span><span class="cmd-label">Команды</span><kbd>Ctrl K</kbd>
-      </button>
-      <div class="layout-buttons">
-        <button id="left-toggle" class="icon-button" data-action="left" aria-label="Левая панель" title="Левая панель (Ctrl+B)" data-icon="panelLeft"></button>
-        <button id="right-toggle" class="icon-button" data-action="right" aria-label="Правая панель" title="Правая панель (Ctrl+Alt+B)" data-icon="panelRight"></button>
-      </div>
-    </div>
-  </header>
-  <main class="work-area">
-    <nav class="rail" aria-label="Панели">
-      <button class="rail-btn" data-mode="files" title="Проводник" aria-label="Проводник" data-icon="files"></button>
-      <button class="rail-btn" data-mode="search" title="Поиск файлов" aria-label="Поиск файлов" data-icon="search"></button>
-      <button class="rail-btn" data-mode="library" title="Библиотека" aria-label="Библиотека" data-icon="library"></button>
-      <button class="rail-btn" data-mode="properties" title="Свойства" aria-label="Свойства" data-icon="settings"></button>
-      <button class="rail-btn" data-mode="appearance" title="Внешний вид" aria-label="Внешний вид" data-icon="eye"></button>
-      <button class="rail-btn" data-mode="nets" title="Цепи" aria-label="Цепи" data-icon="route"></button>
-      <div class="rail-spacer"></div>
-      <button class="rail-btn" data-action="shortcuts" title="Сочетания клавиш" aria-label="Сочетания клавиш" data-icon="keyboard"></button>
-      <button class="rail-btn" data-action="preferences" title="Настройки вида" aria-label="Настройки вида" data-icon="settings"></button>
-    </nav>
-    <aside id="explorer" data-panel="files" aria-labelledby="explorer-title">
-      <header class="panel-head"><span id="explorer-title">Проводник</span></header>
-      <div id="search-row" hidden><input id="file-search" type="search" placeholder="Имя проекта или файла…" aria-label="Поиск по открытым проектам"></div>
-      <div class="workspace-head"><span class="section-label" id="files-label">Проекты</span><span id="project-count" class="count"></span><button class="add-project" data-action="open-project" title="Открыть проект (Ctrl+Alt+O)"><span data-icon="folderPlus"></span>Открыть</button></div>
-      <div id="file-tree" aria-labelledby="explorer-title"></div>
-      <section class="outline"><button id="outline-toggle" class="section-toggle" aria-expanded="true"><span data-icon="chevronDown"></span><span>Объекты</span><span class="count" id="object-count"></span></button><div id="outline-list"></div></section>
-    </aside>
-    <section class="editor" aria-label="Редактор документов">
-      <div class="tab-row"><div id="tabs" role="tablist" aria-label="Открытые документы"></div><button class="open-file" data-action="open" title="Открыть файл проекта" aria-label="Открыть файл проекта" data-icon="plus"></button></div>
-      <div id="document-pane" role="tabpanel">
-        <div class="crumb-row"><div id="breadcrumb"></div><button id="layer-pick" class="layer-pick" title="Выбрать рабочий слой"></button></div>
-        <div id="stage">
-          <canvas id="drawing" tabindex="0" aria-label="Рабочее поле"></canvas>
-          <div id="canvas-tools" class="tool-dock" role="toolbar" aria-label="Инструменты чертежа"></div>
-          <div class="viewport-footer"><span id="view-caption"></span><div class="zoom-bar">
-            <button class="icon-button" data-action="zoom-out" title="Уменьшить (−)" aria-label="Уменьшить" data-icon="minus"></button>
-            <output id="zoom-text">100%</output><button class="icon-button" data-action="zoom-in" title="Увеличить (+)" aria-label="Увеличить" data-icon="plus"></button>
-            <i></i><button class="icon-button" data-action="fit" title="Показать целиком (Home)" aria-label="Показать целиком" data-icon="fit"></button>
-          </div></div>
-        </div>
-        <div id="file-preview" hidden><span id="preview-icon"></span><h2 id="preview-name"></h2><p>Для редактирования файла требуется движок KiCad.</p><a id="project-viewer" hidden>Открыть просмотрщик проекта</a></div>
-      </div>
-      <div id="empty-editor" hidden><span data-icon="files"></span><h2>Нет открытых документов</h2><button class="primary" data-action="open">Открыть файл проекта</button></div>
-    </section>
-    <aside id="inspector" data-panel="properties" aria-label="Свойства"><header class="panel-head"><span>Свойства</span></header><div id="inspector-body"></div></aside>
-    <aside data-panel="library" aria-label="Библиотека" hidden><header class="panel-head"><span>Библиотека</span></header><div id="library-body"></div></aside>
-    <aside data-panel="appearance" aria-label="Внешний вид" hidden><header class="panel-head"><span>Внешний вид</span></header><div id="appearance-body"></div></aside>
-    <aside data-panel="nets" aria-label="Цепи" hidden><header class="panel-head"><span>Цепи</span></header><div id="nets-body"></div></aside>
-  </main>
-  <footer class="status-bar"><span class="status-project"><i data-icon="project"></i><span id="status-project-name"></span></span><span id="save-status"></span><span class="status-space"></span><span id="tool-status"></span><span class="coordinates" id="coordinates"></span><button data-action="grid-options" id="grid-status"></button></footer>
-</div>
-<div id="popup" class="popup" role="menu" hidden></div>
-<dialog id="dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon-button" id="close-dialog" aria-label="Закрыть" data-icon="close"></button></div><div id="dialog-content"></div><input type="file" id="project-folder" webkitdirectory multiple hidden></dialog>
-<div id="notice" role="status" hidden></div>
-</body>
-</html>
+<header>
+  <strong class="brand">EDA <b>Core</b></strong><span class="sep"></span>
+  <details class="menu" id="file-menu"><summary>Файл</summary><div>
+    <button data-do="catalog" hidden>Открыть из EDA Core…</button>
+    <button data-do="folder">Открыть папку проекта…</button><button data-do="zip">Открыть ZIP…</button>
+    <button data-do="example">Контрольный проект KiCad</button><hr>
+    <button data-do="download" data-native>Скачать копию проекта…</button>
+    <button data-do="download-active" data-native>Скачать копию из активного редактора…</button>
+  </div></details>
+  <details class="menu"><summary>Правка</summary><div>
+    <button data-do="undo" data-native>Отменить в KiCad</button><button data-do="redo" data-native>Повторить в KiCad</button>
+  </div></details>
+  <details class="menu"><summary>Вид</summary><div>
+    <button data-do="tree">Проводник</button><button data-do="properties">Свойства</button>
+    <button data-do="swap">Поменять панели местами</button><button data-do="chrome" data-native>Панели и меню KiCad</button>
+    <a href="native-notices.txt" target="_blank" rel="noopener">О сборке и лицензиях</a>
+  </div></details>
+  <span class="header-title">Редактор KiCad</span>
+  <button class="save" data-do="download" data-native>Скачать копию</button>
+</header>
+<main id="workspace">
+  <aside id="explorer"><div class="panel-head"><h2>Проводник</h2><button data-do="open" aria-label="Добавить проект" title="Добавить проект">＋</button><button data-do="tree" aria-label="Скрыть проводник">×</button></div><nav id="projects" aria-label="Файлы и листы проектов"></nav></aside>
+  <section class="edit-area"><div id="tabs" role="tablist" aria-label="Документы"></div>
+    <div id="frames"><article id="welcome"><p class="kicker">Рабочая область</p><h1>Открыть проект KiCad</h1>
+      <p>Выберите рабочую папку, ZIP или пример с иерархической схемой и платой.</p><div class="open-actions">
+      <button data-do="catalog" hidden>Проекты EDA Core</button><button data-do="folder">Папка проекта</button>
+      <button data-do="zip">ZIP проекта</button><button data-do="example">Контрольный проект</button></div></article></div>
+  </section>
+  <aside id="inspector"><div class="panel-head"><h2>Свойства</h2><button data-do="properties" aria-label="Скрыть свойства">×</button></div>
+    <div id="fields"></div></aside>
+</main>
+<footer><button data-do="tree">Проводник</button><button data-do="properties">Свойства</button><output id="status" role="status">Готово</output><span id="context"></span></footer>
+<dialog id="catalog"><div class="panel-head"><h2>Открыть проект EDA Core</h2><button data-do="close-catalog" aria-label="Закрыть">×</button></div><div id="catalog-rows"></div></dialog>
+<input id="folder-input" type="file" webkitdirectory multiple hidden><input id="zip-input" type="file" accept=".zip,application/zip" hidden>
+</body></html>

@@ -36,3 +36,5 @@ cache/sources/
 
 # ── Бэкап оригинальных системных файлов ──
 cache/*-original/
+
+/cache/web-editor-runtime/

@@ -14,7 +14,7 @@ function client(routes, protocol = 'https:') {
       const result = routes[url];
       assert.ok(result, 'Unexpected fetch ' + url);
       return {ok: !result.status, status: result.status || 200, redirected: result.redirected,
-        headers: {get: () => 'application/json'}, json: async () => result};
+        headers: {get: () => 'application/json'}, arrayBuffer: async () => Uint8Array.from(result.bytes || []).buffer, json: async () => result};
     }
   });
   function load(filename) {
@@ -22,6 +22,8 @@ function client(routes, protocol = 'https:') {
   }
   load('projects.js');
   scope.WorkbenchProjects = scope.window.WorkbenchProjects;
+  load('project-files.js');
+  scope.ProjectFiles = scope.window.ProjectFiles;
   load('eda-core.js');
   return {connect: scope.window.WorkbenchCore.connect, projects: scope.WorkbenchProjects, calls};
 }
@@ -68,4 +70,27 @@ test('cross-origin discovery and unreadable projects cannot supply documents', a
   await assert.rejects(core.open(11), /Нет доступа/);
   await assert.rejects(core.open(-1), /адрес/);
   assert.equal(ui.calls.length, 2);
+});
+
+test('native project reads only eligible file IDs from one exact snapshot', async () => {
+  const files = [
+    {id: 9, source_id: 11, snapshot_id: 7, relative_path: 'main.kicad_sch', size_bytes: 2, viewer: {}},
+    {id: 10, source_id: 11, snapshot_id: 7, relative_path: 'private.env', viewer: null}
+  ];
+  const data = {'site.json': {...config, raw:'/kicad/api/files/0/raw'},
+    '/kicad/api/workspaces/11/files': {source:{id:11}, latest_snapshot:{id:7}, files},
+    '/kicad/api/files/9/raw?remote_snapshot=7': {bytes:[65,66]}};
+  const ui = client(data), core = await ui.connect();
+  assert.deepEqual(Array.from((await core.readProject(11)).keys()), ['main.kicad_sch']);
+  files[0].snapshot_id = 8;
+  await assert.rejects(core.readProject(11), /Версия/);
+  assert.equal(ui.calls.filter(c => c.url.includes('/raw?')).length, 1);
+});
+
+test('native project reports a revoked per-file permission without opening a partial copy', async () => {
+  const ui = client({'site.json': {...config, raw:'/kicad/api/files/0/raw'},
+    '/kicad/api/workspaces/11/files': {source:{id:11}, latest_snapshot:{id:7}, files:[
+      {id:9,source_id:11,snapshot_id:7,relative_path:'main.kicad_sch',viewer:{}}
+    ]}, '/kicad/api/files/9/raw?remote_snapshot=7': {status:403}});
+  await assert.rejects((await ui.connect()).readProject(11), /Нет доступа/);
 });

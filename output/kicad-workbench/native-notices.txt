@@ -1,0 +1,18 @@
+KiCad browser engine and wxWidgets port, as shipped by PCBJam v0.3.0.
+The runtime binaries, including images.tar.gz, are redistributed unmodified.
+Corresponding source, submodules, build scripts and notices:
+https://github.com/PCBJam/pcbjam/tree/v0.3.0
+https://github.com/PCBJam/kicad-source-mirror/tree/9257c4b29fdd655bb72575b8ef08c1d5594bd45d
+https://github.com/PCBJam/wxWidgets/tree/852e2c5ef91d3048706c2917da09dfbc94b8bb11
+https://cdn.pcbjam.com/wasm/kicad_editor/v0.3.0/meta.json
+The KiCad binary distribution is covered by the GNU GPL version 3 or later.
+The accompanying GPL is available at gpl-3.txt. See the source trees for
+component-specific terms and copyright notices.
+
+complex-hierarchy.zip contains the KiCad project's complex_hierarchy example
+and its project-local libraries from the source distribution:
+License: CC BY-SA 4.0 (see cc-by-sa-4.txt). The example files are unmodified.
+https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos/complex_hierarchy
+
+fflate 0.8.2, copyright Arjun Barrett. License: MIT; see fflate-license.txt.
+https://github.com/101arrowz/fflate/tree/v0.8.2
