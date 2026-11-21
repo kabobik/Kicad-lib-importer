@@ -74,6 +74,11 @@ window.WorkbenchCore = (() => {
         const data = await index(id, signal), snapshot = data.latest_snapshot?.id;
         if (!Number.isSafeInteger(snapshot) || snapshot <= 0)
           throw new Error('У проекта нет проиндексированной версии. Выполните синхронизацию в EDA Core.');
+        const unavailable = data.files.find(f => !f.viewer && (
+          ['project', 'schematic', 'board', 'symbol_library', 'footprint', 'model'].includes(f.entry_type) ||
+          /(?:^|\/)(?:sym-lib-table|fp-lib-table|design-block-lib-table)$|\.kicad_(?:dru|wks|jobset)$/i.test(f.relative_path)));
+        if (unavailable)
+          throw new Error('В рабочую копию не удалось включить файл проекта: ' + unavailable.relative_path);
         const entries = data.files.filter(f => f.viewer);
         const expected = ProjectFiles.budget(), actual = ProjectFiles.budget(), result = new Map();
         for (const f of entries) {

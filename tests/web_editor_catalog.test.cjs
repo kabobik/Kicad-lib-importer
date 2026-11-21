@@ -94,3 +94,13 @@ test('native project reports a revoked per-file permission without opening a par
     ]}, '/kicad/api/files/9/raw?remote_snapshot=7': {status:403}});
   await assert.rejects((await ui.connect()).readProject(11), /Нет доступа/);
 });
+
+test('an unreadable child schematic cannot silently disappear from a working copy', async () => {
+  const ui = client({'site.json': {...config, raw:'/kicad/api/files/0/raw'},
+    '/kicad/api/workspaces/11/files': {source:{id:11}, latest_snapshot:{id:7}, files:[
+      {id:9,source_id:11,snapshot_id:7,relative_path:'main.kicad_sch',entry_type:'schematic',viewer:{}},
+      {id:10,source_id:11,snapshot_id:7,relative_path:'child.kicad_sch',entry_type:'schematic',viewer:null}
+    ]}});
+  await assert.rejects((await ui.connect()).readProject(11), /child\.kicad_sch/);
+  assert.ok(ui.calls.every(c => !c.url.includes('/raw?')));
+});
