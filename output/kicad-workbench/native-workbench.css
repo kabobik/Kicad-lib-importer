@@ -35,3 +35,9 @@ footer {min-height:26px;background:#20333e;padding:0 6px;gap:6px;font-size:11px}
 dialog {color:inherit;width:min(440px,95vw);padding:0}dialog::backdrop {background:#0008}#catalog-rows {padding:8px;max-height:55vh;overflow:auto}#catalog-rows button {display:block;width:100%}
 @media(max-width:850px){aside{flex-basis:160px}.header-title,#context{display:none}.save{margin-left:auto}}@media(max-width:650px){aside{flex-basis:135px}.brand,.sep{display:none}}
 .sheet-row {display:flex;align-items:center;min-width:0}.sheet-row .doc {flex:1;min-width:0}.disclosure {padding:2px 3px;color:var(--muted)}#fields>button {margin-top:8px;border:1px solid #495866}
+#projects details details {margin-left:10px}
+#projects details details summary {font-weight:500;padding-block:3px}
+#projects small {margin-left:6px;color:var(--muted);font-size:11px}
+.file-info {padding:3px 8px 3px 15px;overflow-wrap:anywhere}
+#choose-project form {margin:0}#project-choices {padding:6px;max-height:60vh;overflow:auto}
+#project-choices button {display:block;width:100%;margin:0;border:0}

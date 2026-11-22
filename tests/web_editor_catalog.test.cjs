@@ -8,7 +8,7 @@ const vm = require('node:vm');
 function client(routes, protocol = 'https:') {
   const calls = [];
   const scope = vm.createContext({
-    URL, window: {}, WorkbenchDraw: {docs: {}}, location: {protocol, origin: 'https://site.example'},
+    URL, TextDecoder, window: {}, WorkbenchDraw: {docs: {}}, location: {protocol, origin: 'https://site.example'},
     async fetch(url, options) {
       calls.push({url, options});
       const result = routes[url];
@@ -24,8 +24,9 @@ function client(routes, protocol = 'https:') {
   scope.WorkbenchProjects = scope.window.WorkbenchProjects;
   load('project-files.js');
   scope.ProjectFiles = scope.window.ProjectFiles;
+  load('project-tree.js');
   load('eda-core.js');
-  return {connect: scope.window.WorkbenchCore.connect, projects: scope.WorkbenchProjects, calls};
+  return {connect: scope.window.WorkbenchCore.connect, projects: scope.WorkbenchProjects, tree: scope.window.ProjectTree, calls};
 }
 const config = {catalog: '/kicad/api/workspaces', files: '/kicad/api/workspaces/0/files', viewer: '/kicad/workspaces/0/viewer'};
 
@@ -103,4 +104,60 @@ test('an unreadable child schematic cannot silently disappear from a working cop
     ]}});
   await assert.rejects((await ui.connect()).readProject(11), /child\.kicad_sch/);
   assert.ok(ui.calls.every(c => !c.url.includes('/raw?')));
+});
+
+test('project sources and registered libraries come from the selected project', () => {
+  const tree = client({}).tree;
+  const files = new Map([
+    ['bundle/Control.kicad_pro', JSON.stringify({schematic: {top_level_sheets: [
+      {name: 'Control', filename: 'Control.kicad_sch'}, {name: 'IO', filename: 'logic/IO.kicad_sch'}
+    ], page_layout_descr_file: 'frames/company.kicad_wks'}})],
+    ['bundle/fp-lib-table', '(fp_lib_table (version 7) (lib (name "A (test)")(uri "${KIPRJMOD}/parts/My Parts.pretty")) (lib (name stock)(uri "${KICAD10_FOOTPRINT_DIR}/stock.pretty")) (lib (name lost)(uri "missing.pretty")(disabled)))'],
+    ['bundle/other/Second.kicad_pro', '{}'], ['bundle/Control-backups/Old.kicad_pro', '{}'],
+    ...['Control.kicad_sch','Control.kicad_pcb','logic/IO.kicad_sch','Control.kicad_dru','frames/company.kicad_wks',
+      'parts/My Parts.pretty/X.kicad_mod','parts/My Parts.pretty/foreign.kicad_sch','extra.kicad_pcb',
+      'other/Second.kicad_pcb','scratch.pretty/Z.kicad_mod','blocks.kicad_blocks/x.kicad_block/x.kicad_sch',
+      'unassigned.kicad_wks','out/board.gbr','readme.md'].map(p => ['bundle/' + p, ''])
+  ].map(([p, s]) => [p, Buffer.from(s)]));
+  assert.deepEqual(Array.from(tree.choices(files)), ['bundle/Control.kicad_pro','bundle/other/Second.kicad_pro']);
+  const project = tree.describe(files, 'bundle/Control.kicad_pro');
+  assert.deepEqual(Array.from(project.roots), ['bundle/Control.kicad_sch','bundle/logic/IO.kicad_sch','bundle/Control.kicad_pcb']);
+  assert.deepEqual(Array.from(project.settings), ['bundle/Control.kicad_pro','bundle/Control.kicad_dru','bundle/frames/company.kicad_wks']);
+  const [local, external, missing] = project.libraries[0].entries;
+  assert.equal(local.name, 'A (test)');
+  assert.deepEqual(Array.from(local.members), ['bundle/parts/My Parts.pretty/X.kicad_mod']);
+  assert.equal(external.status, 'Внешняя ссылка');
+  assert.ok(missing.disabled && missing.status);
+  assert.equal(tree.describe(files, 'bundle/other/Second.kicad_pro').first, 'bundle/other/Second.kicad_pcb');
+  assert.ok(files.has('bundle/extra.kicad_pcb'));
+});
+
+test('native sheet instances keep their parents even when root paths collide and pages interleave', () => {
+  const tree = client({}).tree;
+  const ids = file => tree.childIds(Buffer.from('(kicad_sch (uuid root) (text "(sheet (uuid wrong))") (sheet (at 0 0) (uuid "' +
+    (file === 'root-a' ? 'a' : 'b') + '") (property "Sheetfile" "nested/same.kicad_sch")))'));
+  const sheet = (file, depth, path, parent, page) => ({file, depth, path, parent, page: String(page)});
+  const forest = tree.hierarchy([sheet('root-a',0,'/','',1), sheet('root-b',0,'/','',2),
+    sheet('nested/same.kicad_sch',1,'/b/','/',3), sheet('nested/same.kicad_sch',1,'/a/','/',4),
+    sheet('below',2,'/a/c/','/a/',5)], ids);
+  assert.equal(forest.unresolved.length, 0);
+  assert.equal(forest.roots[0].children[0].path, '/a/');
+  assert.equal(forest.roots[0].children[0].children[0].file, 'below');
+  assert.equal(forest.roots[1].children[0].path, '/b/');
+  assert.deepEqual(Array.from(ids('root-a')), ['a']);
+});
+
+test('nested project tables resolve their own includes, KIPRJMOD and repeated tables', () => {
+  const tree = client({}).tree;
+  const files = new Map(Object.entries({
+    'p/A.kicad_pro': '{}',
+    'p/sym-lib-table': '(sym_lib_table (lib (name Team)(type Table)(uri "tables/team")))',
+    'p/tables/team': '(sym_lib_table (lib (name Parts)(type KiCad)(uri "${KIPRJMOD}/libs/parts.kicad_sym")) (lib (name Parent)(type Table)(uri "../sym-lib-table")))',
+    'p/libs/parts.kicad_sym': ''
+  }).map(([name, value]) => [name, Buffer.from(value)]));
+  const [parts, parent] = tree.describe(files, 'p/A.kicad_pro').libraries[0].entries[0].entries;
+  assert.equal(parts.local, 'p/libs/parts.kicad_sym');
+  assert.equal(parts.status, '');
+  assert.equal(parent.status, 'Таблица уже включена');
+  assert.equal(parent.entries, undefined);
 });

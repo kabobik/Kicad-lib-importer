@@ -47,12 +47,6 @@ window.ProjectFiles = (() => {
     if (/\.kicad_pcb$/i.test(path)) return 'board';
     return null;
   }
-  function documents(files) {
-    const list = [...files.keys()].filter(kind).sort();
-    const manifests = [...files.keys()].filter(p => /\.kicad_pro$/i.test(p));
-    const root = manifests.map(p => p.replace(/\.kicad_pro$/i, '.kicad_sch')).find(p => files.has(p));
-    return {list, first: root || list[0]};
-  }
   function same(left, right) {
     return left === right || (left && right && left.length === right.length && left.every((v,i) => v === right[i]));
   }
@@ -81,5 +75,5 @@ window.ProjectFiles = (() => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
-  return {path, budget, unzip, folder, kind, documents, merge, download};
+  return {path, budget, unzip, folder, kind, merge, download};
 })();

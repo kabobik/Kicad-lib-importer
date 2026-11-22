@@ -5,6 +5,7 @@
   <title>Редактор KiCad · EDA Core</title>
   <link rel="stylesheet" href="native-workbench.css">
   <script defer src="fflate.js"></script><script defer src="project-files.js"></script>
+  <script defer src="project-tree.js"></script>
   <script defer src="eda-core.js"></script><script defer src="native-workbench.js"></script>
 </head>
 <body>
@@ -41,5 +42,6 @@
 </main>
 <footer><button data-do="tree">Проводник</button><button data-do="properties">Свойства</button><output id="status" role="status">Готово</output><span id="context"></span></footer>
 <dialog id="catalog"><div class="panel-head"><h2>Открыть проект EDA Core</h2><button data-do="close-catalog" aria-label="Закрыть">×</button></div><div id="catalog-rows"></div></dialog>
+<dialog id="choose-project"><form method="dialog"><div class="panel-head"><h2>Выберите проект</h2><button value="" aria-label="Закрыть">×</button></div><div id="project-choices"></div></form></dialog>
 <input id="folder-input" type="file" webkitdirectory multiple hidden><input id="zip-input" type="file" accept=".zip,application/zip" hidden>
 </body></html>

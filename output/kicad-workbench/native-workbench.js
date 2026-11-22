@@ -27,13 +27,13 @@
     catch (error) { message(error.message || String(error), true); }
     finally { running = false; refresh(); }
   }
-  function docKey(session, sheet) { return JSON.stringify([session.project.id, session.file, sheet || '']); }
+  function docKey(session, sheet, file) { return JSON.stringify([session.project.id, session.file, sheet || '', file || '']); }
   function showTabs() {
     const list = $('tabs');
     list.replaceChildren();
     for (const tab of tabs.values()) {
       const row = el('div'); row.className = 'tab' + (tab === active ? ' active' : '');
-      const name = button(tab.label, () => activate(tab), tab.session.project.name + ' / ' + tab.session.file);
+      const name = button(tab.label, () => activate(tab), tab.session.project.name + ' / ' + (tab.source || tab.session.file));
       name.setAttribute('role','tab'); name.setAttribute('aria-selected', String(tab === active));
       if ([...tabs.values()].some(t => t !== tab && t.label === tab.label)) name.append(el('small', tab.session.project.name));
       const close = button('×', () => closeTab(tab), 'Закрыть вкладку');
@@ -54,31 +54,33 @@
     showTabs();
     message('Вкладка закрыта. Рабочая копия доступна в проводнике.');
   }
-  function tabFor(session, sheet = '') {
-    const root = session.tree?.sheets.find(s => s.depth === 0);
-    if (sheet === root?.path) sheet = '';
-    const key = docKey(session, sheet);
+  function tabFor(session, sheet = '', file) {
+    const leaf = session.tree?.sheets.find(s => s.path === sheet && (!file || s.file === file));
+    const source = leaf?.file.startsWith(session.api.root) ? leaf.file.slice(session.api.root.length) : '';
+    if (leaf && !leaf.parent && source === session.file) sheet = '';
+    const key = docKey(session, sheet, sheet && source);
     if (!tabs.has(key)) {
-      const label = sheet ? session.tree.sheets.find(s => s.path === sheet).name : basename(session.file);
-      tabs.set(key, {key, session, sheet, label});
+      const label = sheet && leaf ? (leaf.parent ? leaf.name : basename(source)) : basename(session.file);
+      tabs.set(key, {key, session, sheet, source, label});
     }
     return tabs.get(key);
   }
-  async function activate(tab) {
+  async function activate(tab, navigate = true) {
     if (active) active.session.frame.hidden = true;
     active = tab;
     const session = tab.session;
     session.frame.hidden = false;
     props(session,null);
     showTabs();
-    const path = tab.sheet || session.tree?.sheets.find(s => s.depth === 0)?.path;
-    if (path && !session.api.busy) await session.api.enterSheet(path);
+    const file = session.api?.root + (tab.source || session.file);
+    const path = tab.sheet || session.tree?.sheets.find(s => !s.parent && s.file === file)?.path;
+    if (navigate && path && !session.api.busy) await session.api.enterSheet(path, file);
     treeKey = ''; panelKey = '';
     message(session.file);
   }
-  async function open(project, file, sheet) {
+  async function open(project, file, sheet, source) {
     let session = project.sessions.get(file);
-    if (session) return activate(tabFor(session, sheet));
+    if (session) return activate(tabFor(session, sheet, source && session.api.root + source));
     const frame = el('iframe');
     frame.title = 'KiCad — ' + project.name + ' / ' + file;
     // Register before navigation, even when the container serves from the browser cache.
@@ -96,7 +98,13 @@
       await loaded;
       session.api = frame.contentWindow.KiCadFrame;
       if (!session.api) throw new Error('Сервис не вернул окно KiCad. Проверьте вход в EDA Core.');
-      await session.api.boot(project.files, file, ProjectFiles.kind(file));
+      await session.api.boot(project.files, file, ProjectFiles.kind(file), project.entry);
+      if (ProjectFiles.kind(file) === 'sch') {
+        const loaded = session.api.state().tree.sheets.filter(s => !s.parent);
+        const missing = project.roots.find(p => ProjectFiles.kind(p) === 'sch' && project.files.has(p) &&
+          !loaded.some(s => s.file === session.api.root + p));
+        if (missing) throw new Error('KiCad не загрузил объявленный главный лист: ' + missing);
+      }
       showTabs(); message('Открыт ' + file);
     } catch (error) {
       project.sessions.delete(file);
@@ -106,13 +114,32 @@
     }
   }
   async function addProject(id, name, files) {
-    const {list, first} = ProjectFiles.documents(files);
-    if (!first) throw new Error('В проекте нет .kicad_sch или .kicad_pcb.');
-    const project = {id, name, files, list, sessions:new Map(), pending:false};
+    const choices = ProjectTree.choices(files);
+    if (!choices.length) throw new Error('В рабочей копии нет проекта KiCad, схемы или платы.');
+    let entry = choices[0];
+    if (choices.length > 1) {
+      const dialog = $('choose-project'), rows = $('project-choices');
+      dialog.querySelector('h2').textContent = ProjectFiles.kind(entry) ? 'Открыть отдельный документ' : 'Выберите проект';
+      rows.replaceChildren();
+      for (const path of choices) {
+        const pick = el('button', path); pick.value = path; rows.append(pick);
+      }
+      dialog.returnValue = '';
+      const choice = new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue), {once:true}));
+      dialog.showModal();
+      entry = await choice;
+      if (!entry) return;
+      id = JSON.stringify([id, entry]);
+      name = basename(entry).replace(/\.kicad_(?:pro|pcb|sch)$/i, '');
+    }
+    const existing = projects.get(id);
+    if (existing) return existing.first && open(existing, existing.first);
+    const project = {id, name, files, entry, ...ProjectTree.describe(files, entry), sessions:new Map(), pending:false};
     projects.set(id, project);
     treeKey = '';
     showTree();
-    await open(project, first);
+    if (project.first) await open(project, project.first);
+    else message('В рабочей копии нет доступной схемы или платы проекта.', true);
   }
   function showTree() {
     const key = JSON.stringify([[...projects.keys()], active?.key,
@@ -120,36 +147,66 @@
     if (key === treeKey) return;
     treeKey = key;
     $('projects').replaceChildren();
-    function group(parent, key, title) {
+    function group(parent, key, title, expanded = true) {
       const details = el('details'), summary = el('summary', title);
-      details.open = !collapsed.has(key);
+      details.open = expanded !== collapsed.has(key);
       details.ontoggle = () => {
         if (!details.isConnected) return;
-        if (details.open) collapsed.delete(key); else collapsed.add(key);
+        if (details.open === expanded) collapsed.delete(key); else collapsed.add(key);
       };
       details.append(summary); parent.append(details);
       return details;
     }
     for (const p of projects.values()) {
       const root = group($('projects'), p.id, p.name);
-      const claimed = new Set();
-      const doc = (parent, file, sheet, title, depth) => {
-        const row = button(title, () => open(p, file, sheet), file);
+      root.dataset.project = p.entry;
+      const keyFor = (...parts) => JSON.stringify([p.id,...parts]);
+      const sources = group(root, keyFor('sources'), 'Исходники');
+      function info(parent, label, path, note = '') {
+        const line = el('div', label);
+        line.className = 'file-info';
+        line.title = path; line.dataset.file = path;
+        if (note) line.append(el('small', note));
+        parent.append(line);
+      }
+      const doc = (parent, file, sheet, title, depth, source = file) => {
+        const row = button(title, () => open(p, file, sheet, source), source);
         row.className = 'doc ' + ProjectFiles.kind(file);
+        row.dataset.file = source; row.dataset.label = title;
+        if (sheet && title !== basename(source)) {
+          const dir = p.entry.slice(0, p.entry.lastIndexOf('/') + 1);
+          row.append(el('small', source.startsWith(dir) ? source.slice(dir.length) : source));
+        }
         row.style.paddingLeft = (14 + depth * 13) + 'px';
-        if (active?.session.project === p && active.session.file === file && active.sheet === (sheet || ''))
+        if (active?.session.project === p && active.session.file === file && active.sheet === (sheet || '') &&
+            (active.source || file) === source)
           row.classList.add('current');
         parent.append(row);
       };
-      for (const session of p.sessions.values()) {
-        if (!session.tree?.sheets.length) continue;
+      const schema = [...p.sessions.values()].find(s => s.tree?.sheets.length);
+      const relative = (s, leaf) => leaf.file.startsWith(s.api.root) ? leaf.file.slice(s.api.root.length) : leaf.file;
+      const claimed = new Set();
+      if (schema) {
+        const session = schema;
+        const {roots, unresolved} = ProjectTree.hierarchy(session.tree.sheets, file => {
+          session.childIds ??= new Map();
+          if (!session.childIds.has(file))
+            session.childIds.set(file, ProjectTree.childIds(p.files.get(relative(session, {file}))));
+          return session.childIds.get(file);
+        });
+        const nativeNavigator = async () => {
+          await activate(tabFor(session, session.tree.current, session.tree.currentFile), false);
+          if (session.api.chrome(true)) session.chrome = true;
+        };
+        let needsNavigator = unresolved.length > 0;
         const put = (leaf, depth, parent) => {
-          if (leaf.file.startsWith(session.api.root)) claimed.add(leaf.file.slice(session.api.root.length));
-          const children = session.tree.sheets.filter(s => s.parent === leaf.path);
+          const source = relative(session, leaf);
+          claimed.add(source);
+          const children = leaf.children;
           const row = el('div'); row.className = 'sheet-row'; parent.append(row);
           const branch = el('div');
           if (children.length) {
-            const key = docKey(session, leaf.path);
+            const key = docKey(session, leaf.path, leaf.file);
             const expand = button('', () => {
               if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
               treeKey = ''; showTree();
@@ -160,22 +217,62 @@
             expand.className = 'disclosure'; row.append(expand);
             branch.hidden = collapsed.has(key);
           }
-          doc(row, session.file, depth ? leaf.path : '', depth ? leaf.name : basename(session.file), children.length ? 0 : depth);
+          if (leaf.ambiguous) {
+            needsNavigator = true;
+            info(row, leaf.name, source, leaf.page + ' · ' + source);
+          } else {
+            const path = !leaf.parent && source === session.file ? '' : leaf.path;
+            doc(row, session.file, path, leaf.parent ? leaf.name : basename(source), children.length ? 0 : depth, source);
+          }
           if (children.length) {
             parent.append(branch);
             for (const child of children) put(child, depth+1, branch);
           }
         };
-        const first = session.tree.sheets.find(s => s.depth === 0);
-        if (first) put(first, 0, root);
+        for (const leaf of roots) put(leaf, 0, sources);
+        if (unresolved.length) {
+          const list = group(sources, keyFor('native-sheets'), 'Листы без однозначного родителя');
+          for (const leaf of unresolved) put(leaf, 0, list);
+        }
+        if (needsNavigator) sources.append(button('Открыть навигатор KiCad', nativeNavigator));
       }
-      for (const file of p.list) if (!claimed.has(file)) doc(root, file, '', file, 0);
+      for (const file of p.roots) {
+        if (claimed.has(file)) continue;
+        if (p.files.has(file)) doc(sources, file, '', basename(file), 0);
+        else info(sources, basename(file), file, 'Нет в рабочей копии');
+      }
+      if (p.libraries.length) {
+        const libs = group(root, keyFor('libraries'), 'Библиотеки проекта', false);
+        for (const table of p.libraries) {
+          const section = group(libs, keyFor('table', table.path), table.label);
+          section.querySelector('summary').title = table.path;
+          if (table.error || !table.entries.length) info(section, basename(table.path), table.path, table.error || 'Нет подключений');
+          function library(parent, lib, owner) {
+            const target = lib.local || lib.uri;
+            const note = [lib.disabled && 'Отключена', lib.error || lib.status].filter(Boolean).join(' · ');
+            const filename = basename(target);
+            const label = filename === lib.name || filename.slice(0, filename.lastIndexOf('.')) === lib.name
+              ? filename : lib.name + ' · ' + filename;
+            if (!lib.members.length && !lib.entries?.length) { info(parent, label, target, note); return; }
+            const collection = group(parent, keyFor('library', owner, lib.name), label, false);
+            collection.querySelector('summary').title = target;
+            if (note) collection.querySelector('summary').append(el('small', note));
+            for (const member of lib.members) info(collection, member.slice(target.length + 1), member);
+            for (const entry of lib.entries || []) library(collection, entry, target);
+          }
+          for (const lib of table.entries) library(section, lib, table.path);
+        }
+      }
+      if (p.settings.length) {
+        const settings = group(root, keyFor('settings'), 'Настройки проекта', false);
+        for (const path of p.settings) info(settings, basename(path), path);
+      }
     }
   }
   function props(session, s) {
     const area = $('fields');
     const symbol = s?.selected.length === 1 && s.symbols.find(x => x.uuid === s.selected[0]);
-    const sheet = s?.tree.sheets.find(n => n.path === s.tree.current);
+    const sheet = s?.tree.sheets.find(n => n.path === s.tree.current && n.file === s.tree.currentFile);
     const key = JSON.stringify([active?.key,s?.selected,sheet?.path,symbol,s?.symbols.map(x => [x.uuid,x.ref]),!!s]);
     if (key === panelKey) return;
     panelKey = key;
@@ -239,7 +336,7 @@
       if (state.modified || state.revision !== session.revision) session.project.pending = true;
       session.revision = state.revision; session.modified = state.modified;
       if (state.tree.sheets.length) {
-        const actual = tabFor(session,state.tree.current);
+        const actual = tabFor(session,state.tree.current,state.tree.currentFile);
         if (actual !== active) { active = actual; showTabs(); }
       }
       showTree(); props(session,state);
@@ -261,7 +358,7 @@
   }
   async function example() {
     const existing = projects.get('sample');
-    if (existing) return open(existing,ProjectFiles.documents(existing.files).first);
+    if (existing) return open(existing, existing.first);
     const response = await fetch('complex-hierarchy.zip');
     if (!response.ok) throw new Error('Не удалось открыть контрольный проект.');
     await addProject('sample','complex_hierarchy',ProjectFiles.unzip(new Uint8Array(await response.arrayBuffer())));
@@ -276,7 +373,7 @@
         $('catalog').close();
         const key = 'eda-' + source.id;
         if (projects.has(key)) {
-          const p = projects.get(key); return open(p, ProjectFiles.documents(p.files).first);
+          const p = projects.get(key); return p.first && open(p, p.first);
         }
         message('Загрузка версии проекта ' + source.name + '…');
         const files = await host.readProject(source.id);

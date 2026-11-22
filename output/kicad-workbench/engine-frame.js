@@ -6,8 +6,8 @@ window.KiCadFrame = (() => {
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const loading = document.getElementById('loading');
   const asset = name => new URL(name, location.href).href;
-  let ready = false, started = false, fault = '', kind, currentFile;
-  let revision = 0;
+  let ready = false, started = false, fault = '', kind, currentFile, shownFile;
+  let revision = 0, sheetEvent = 0;
   const transient = name => name.startsWith('~') || name.startsWith('#') ||
     name.endsWith('.lck') || name.endsWith('.kicad_prl') || name.endsWith('-backups');
   const mod = () => window.Module;
@@ -44,7 +44,7 @@ window.KiCadFrame = (() => {
       throw new Error('Некорректный путь в проекте.');
     return path;
   }
-  async function boot(files, path, editorKind) {
+  async function boot(files, path, editorKind, projectEntry) {
     if (started) throw new Error('Сессия KiCad уже открыта.');
     started = true;
     kind = editorKind;
@@ -57,7 +57,9 @@ window.KiCadFrame = (() => {
     window.mainWindow = document.getElementById('main-window');
     window.kicadCollab = {
       onItems() { revision++; },
-      onSave() { revision++; }
+      onSave() { revision++; },
+      onSheetChanged(file) { shownFile = file; },
+      onSheetsState() { sheetEvent++; }
     };
     const canvas = document.getElementById('canvas');
     canvas.style.width = innerWidth + 'px';
@@ -97,24 +99,54 @@ window.KiCadFrame = (() => {
     await until(() => window.wxElementRegistry?.findAll({visible:true}).some(e =>
       /Frame$/.test(e.typeName) || e.name?.endsWith('Frame')), 'KiCad не открыл окно редактора.');
     loading.textContent = 'Открытие ' + path;
-    const opened = await mod().kicadOpenFile(root + path);
-    if (!opened) throw new Error('KiCad не открыл ' + path);
-    await until(() => !mod().kicadOpenFileBusy(), 'KiCad не закончил загрузку проекта.', 300000);
+    // Eeschema selects the .kicad_pro by replacing the entry filename's extension.
+    // A temporary same-stem link gives it that context when all declared roots have other names.
+    const launch = !board && projectEntry?.endsWith('.kicad_pro')
+      ? relative(projectEntry.slice(0, -'.kicad_pro'.length) + '.kicad_sch') : path;
+    const temporary = launch !== path && !files.has(launch);
+    if (temporary) fs().symlink(root + path, root + launch);
+    try {
+      const opened = await mod().kicadOpenFile(root + launch);
+      if (!opened) throw new Error('KiCad не открыл ' + path);
+      await until(() => !mod().kicadOpenFileBusy(), 'KiCad не закончил загрузку проекта.', 300000);
+    } finally {
+      if (temporary) fs().unlink(root + launch);
+    }
     ready = true;
     loading.hidden = true;
   }
   function state() {
     check();
     const m = mod();
-    const tree = kind === 'board' ? {sheets: [], current: ''} : JSON.parse(m.kicadSheetsGetTree());
+    const tree = kind === 'board' ? {sheets: [], current: ''} : sheetTree();
     const symbols = kind === 'board' ? [] : JSON.parse(m.kicadSheetSymbols());
     const selected = JSON.parse(m.kicadCollabGetSelection());
     return {tree, symbols, selected, modified: document.title.startsWith('*'), revision};
   }
-  async function enterSheet(path) {
+  function sheetTree() {
+    const tree = JSON.parse(mod().kicadSheetsGetTree());
+    tree.currentFile = shownFile || tree.sheets.find(s => s.path === tree.current)?.file;
+    return tree;
+  }
+  async function enterSheet(path, file) {
     check();
+    const tree = sheetTree();
+    if (tree.current === path && (!file || tree.currentFile === file)) return;
+    const matches = tree.sheets.filter(s => s.path === path);
+    if (file && matches.filter(s => s.file === file).length !== 1)
+      throw new Error('Выберите экземпляр в навигаторе KiCad.');
+    const previous = sheetEvent;
     if (!mod().kicadSheetsEnter(path)) throw new Error('KiCad не нашёл экземпляр листа.');
-    await until(() => JSON.parse(mod().kicadSheetsGetTree()).current === path, 'Переход на лист не завершён.');
+    await until(() => sheetEvent !== previous && sheetTree().current === path, 'Переход на лист не завершён.');
+    if (matches.length < 2 || !file) return;
+    // v0.3.0 enters the first matching path. The native Next Sheet action follows the
+    // loaded project hierarchy; onSheetChanged confirms the actual screen at each step.
+    for (let i = 0; i < tree.sheets.length; i++) {
+      const current = sheetTree();
+      if (current.current === path && current.currentFile === file) return;
+      await action('nextSheet');
+    }
+    throw new Error('Выберите экземпляр в навигаторе KiCad.');
   }
   async function select(uuid) {
     check();
@@ -129,7 +161,8 @@ window.KiCadFrame = (() => {
         !symbol || symbol.ref.startsWith('#') || symbol.value !== previous)
       throw new Error('Выделение или исходное значение изменилось. Проверьте объект.');
     if (value === previous) return;
-    const sheet = tree.sheets.find(s => s.path === sheetPath);
+    const sheet = tree.sheets.find(s => s.path === sheetPath && s.file === tree.currentFile);
+    if (!sheet) throw new Error('KiCad не подтвердил активный файл листа.');
     // PCBJam v0.3.0: scoped edit on SCH_SCREEN, SCH_COMMIT and native undo.
     const count = mod().kicadCollabTestAuditFields(JSON.stringify([{sheet: sheet.file, uuid, value}]));
     if (count !== 1) throw new Error('KiCad отклонил изменение номинала.');
@@ -138,7 +171,8 @@ window.KiCadFrame = (() => {
   }
   function action(name) {
     check();
-    const native = {undo:'common.Interactive.undo', redo:'common.Interactive.redo', save:'common.Control.save'}[name];
+    const native = {undo:'common.Interactive.undo', redo:'common.Interactive.redo', save:'common.Control.save',
+      nextSheet:'eeschema.NavigateTool.next'}[name];
     return new Promise((resolve, reject) => {
       const done = event => {
         if (event.detail.name === native) finish();
@@ -176,7 +210,8 @@ window.KiCadFrame = (() => {
       }
     }
     visit('');
-    for (const name of original.keys()) if (!present.has(name)) changes.set(name, null);
+    for (const name of original.keys())
+      if (!present.has(name) && !disk.analyzePath(root + name).exists) changes.set(name, null);
     return changes;
   }
   return {root, boot, state, select, enterSheet, setValue, action, snapshot,

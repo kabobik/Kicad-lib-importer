@@ -52,7 +52,7 @@ class Browser:
         self.evaluate(f"document.querySelector({json.dumps(selector)}).click()")
 
     def sheet(self, name):
-        self.evaluate(f"[...document.querySelectorAll('#projects .doc')].find(n => n.textContent === {json.dumps(name)}).click()")
+        self.evaluate(f"[...document.querySelectorAll('#projects .doc')].find(n => n.dataset.label === {json.dumps(name)}).click()")
 
 
 def edit_project(browser, origin, output):
@@ -90,6 +90,77 @@ def edit_project(browser, origin, output):
     browser.sheet("complex_hierarchy.kicad_pcb")
     browser.wait("document.querySelector('iframe:not([hidden])')?.contentWindow?.KiCadFrame?.ready && document.querySelector('iframe:not([hidden])').contentDocument.title.includes('PCB Editor')")
     return archive
+
+
+def nested_project(browser, destination):
+    fixture = Path(__file__).resolve().parents[1] / "output/kicad-workbench/complex-hierarchy.zip"
+    folder = "hardware/A/"
+    project = folder + "complex_hierarchy.kicad_pro"
+    child = folder + "sheets/power/ampli_ht.kicad_sch"
+    extra_root = "Power.kicad_sch"
+    extra_id = "dfb82d6f-57cf-4e1d-a092-aa27647ca49b"
+    archive = destination / "bundle.zip"
+    with zipfile.ZipFile(fixture) as original, zipfile.ZipFile(archive, "w") as bundle:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "complex_hierarchy.kicad_sch":
+                data = data.replace(b'"Sheetfile" "ampli_ht.kicad_sch"', b'"Sheetfile" "sheets/power/ampli_ht.kicad_sch"')
+            if name == "complex_hierarchy.kicad_pro":
+                config = json.loads(data)
+                config["schematic"]["top_level_sheets"].append({"name": "Power", "filename": extra_root, "uuid": extra_id})
+                data = json.dumps(config).encode()
+            bundle.writestr(child if name == "ampli_ht.kicad_sch" else folder + name, data)
+        bundle.writestr(folder + extra_root, f'(kicad_sch (version 20260306) (generator "eeschema") '
+                                            f'(uuid "{extra_id}") (paper "A4") (lib_symbols) '
+                                            '(sheet_instances (path "/" (page "4"))) (embedded_fonts no))')
+        foreign = {
+            folder + "archive/spare.kicad_pcb": original.read("complex_hierarchy.kicad_pcb"),
+            folder + "archive/ampli_ht.kicad_sch": original.read("ampli_ht.kicad_sch"),
+            folder + "unregistered.kicad_sym": original.read("complex_hierarchy.kicad_sym"),
+            folder + "complex_hierarchy-backups/preserved.zip": b"existing backup",
+            folder + "fabrication/output.gbr": b"output",
+            "hardware/B/other.kicad_pro": b"{}",
+            "hardware/B/other.kicad_pcb": original.read("complex_hierarchy.kicad_pcb"),
+        }
+        for name, data in foreign.items():
+            bundle.writestr(name, data)
+
+    node = browser.send("DOM.querySelector", nodeId=browser.send("DOM.getDocument")["root"]["nodeId"],
+                        selector="#zip-input")["nodeId"]
+    browser.send("DOM.setFileInputFiles", nodeId=node, files=[str(archive)])
+    browser.wait("document.querySelector('#choose-project').open")
+    browser.click(f'#project-choices button[value="{project}"]')
+    selector = f'#projects details[data-project="{project}"]'
+    browser.wait(f'document.querySelectorAll(\'{selector} .doc[data-file="{child}"]\').length === 2')
+    browser.evaluate(f"void Object.defineProperty(window, 'nestedExplorer', {{get:()=>document.querySelector({json.dumps(selector)})}})")
+    listed = browser.evaluate("[...nestedExplorer.querySelectorAll('.doc')].map(n=>n.dataset.file)")
+    assert sorted(listed) == sorted([folder + "complex_hierarchy.kicad_sch", child, child, folder + extra_root,
+                                     folder + "complex_hierarchy.kicad_pcb"])
+    assert not set(foreign).intersection(browser.evaluate("[...nestedExplorer.querySelectorAll('[data-file]')].map(n=>n.dataset.file)"))
+    browser.evaluate("nestedExplorer.querySelector('.disclosure').click()")
+    browser.wait(f"!nestedExplorer.querySelector('[data-file=\"{child}\"]').checkVisibility()")
+    browser.evaluate("nestedExplorer.querySelector('.disclosure').click()")
+    for filename in (extra_root, "complex_hierarchy.kicad_sch"):
+        browser.evaluate(f"nestedExplorer.querySelector('[data-label=\"{filename}\"]').click()")
+        browser.wait(f"document.querySelector('iframe:not([hidden])').contentDocument.title.startsWith({json.dumps(Path(filename).stem)})"
+                     f" && [...document.querySelectorAll('#fields dd')].some(n=>n.textContent==={json.dumps(folder + filename)})")
+    browser.evaluate("nestedExplorer.querySelector('[data-label=ampli_ht_vertical]').click()")
+    browser.wait("document.querySelector('#fields').textContent.includes('sheets/power/ampli_ht.kicad_sch') && "
+                 "[...document.querySelectorAll('#sheet-symbols option')].some(o=>o.text==='R201')")
+    browser.evaluate("[...nestedExplorer.querySelectorAll('summary')].find(n=>n.textContent==='Библиотеки проекта').click()")
+    footprint = folder + "complex_hierarchy.pretty/TO-92_HandSolder.kicad_mod"
+    browser.evaluate(f"nestedExplorer.querySelector('[data-file=\"{footprint}\"]').closest('details').querySelector('summary').click()")
+    assert browser.evaluate(f"nestedExplorer.querySelector('[data-file=\"{footprint}\"]').checkVisibility()")
+    assert browser.evaluate("[...nestedExplorer.querySelectorAll('small')].filter(n=>n.textContent==='Внешняя ссылка').length") == 4
+
+    downloads = destination / "nested-download"
+    downloads.mkdir()
+    browser.send("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(downloads))
+    browser.click("header .save")
+    saved = wait_for(lambda: next(downloads.glob("*.zip"), None))
+    with zipfile.ZipFile(saved) as exported:
+        assert all(exported.read(name) == data for name, data in foreign.items())
+    print("Nested sheet instances, project choice, library members and original archive contents verified")
 
 
 def netlist(archive, destination):
@@ -134,7 +205,9 @@ def main():
             with urlopen(f"http://127.0.0.1:{port}/json/list") as response:
                 target = next(p for p in json.load(response) if p["type"] == "page")
             with connect(target["webSocketDebuggerUrl"]) as connection:
-                archive = edit_project(Browser(connection), args.url, root)
+                browser = Browser(connection)
+                archive = edit_project(browser, args.url, root)
+                nested_project(browser, root)
             verify(archive, root)
         finally:
             process.terminate()
