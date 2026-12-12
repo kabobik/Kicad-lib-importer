@@ -73,6 +73,7 @@ export const LibraryPanel: React.FC = () => {
   } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingPartRef = useRef(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(360);
 
@@ -173,6 +174,28 @@ export const LibraryPanel: React.FC = () => {
     return () => ro.disconnect();
   }, []);
 
+  // Ensure body drag class is always cleared on drop/dragend or component unmount
+  useEffect(() => {
+    const clearPartDrag = () => {
+      if (!isDraggingPartRef.current) return;
+      isDraggingPartRef.current = false;
+      if (typeof document !== 'undefined') {
+        document.body.classList.remove('is-dragging-layout');
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('dragend', clearPartDrag);
+      window.addEventListener('drop', clearPartDrag);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('dragend', clearPartDrag);
+        window.removeEventListener('drop', clearPartDrag);
+      }
+      clearPartDrag();
+    };
+  }, []);
+
   const displayedColumns = useMemo(() => {
     const activeCols = columnOrder.filter(
       (col) => visibleFields.has(col) && !groupBy.includes(col),
@@ -244,11 +267,19 @@ export const LibraryPanel: React.FC = () => {
   );
 
   const handlePlaceClick = async (rec: LibraryRecord) => {
-    if (!activeProvider || !activeEngine || !canPlaceTarget) return;
+    if (!activeProvider || !activeEngine || !activeTab || !canPlaceTarget) return;
     try {
       const payload = await activeProvider.resolvePayload(rec.id);
-      setPendingPlacePart(payload);
-      await activeEngine.setTool('place');
+      if (activeEngine.id.startsWith('wasm-')) {
+        if (activeTab.kind === 'pcb') {
+          await activeEngine.placeFootprint(payload);
+        } else {
+          await activeEngine.placeSymbol(payload);
+        }
+      } else {
+        setPendingPlacePart(payload);
+        await activeEngine.setTool('place');
+      }
       if (typeof window !== 'undefined' && window.innerWidth <= 760) {
         toggleSide(sideOf.library, false);
       }
@@ -527,6 +558,17 @@ export const LibraryPanel: React.FC = () => {
                           JSON.stringify({ providerId: rec.providerId, recordId: rec.id }),
                         );
                         e.dataTransfer.effectAllowed = 'copy';
+                        isDraggingPartRef.current = true;
+                        if (typeof document !== 'undefined') {
+                          document.body.classList.add('is-dragging-layout');
+                        }
+                      }}
+                      onDragEnd={() => {
+                        if (!isDraggingPartRef.current) return;
+                        isDraggingPartRef.current = false;
+                        if (typeof document !== 'undefined') {
+                          document.body.classList.remove('is-dragging-layout');
+                        }
                       }}
                     >
                       {displayedColumns.map((col) => {

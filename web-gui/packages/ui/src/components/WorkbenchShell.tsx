@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   EditorKind,
+  EngineAdapter,
   HostConfig,
   KiCadLibraryPayload,
   ProjectSnapshot,
@@ -268,6 +269,36 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     const getActiveProject = () => {
       const tab = getActiveTab();
       return tab ? useWorkspaceStore.getState().projects.get(tab.projectId) ?? null : null;
+    };
+    const waitForEngineReady = async (engine: EngineAdapter | null): Promise<EngineAdapter | null> => {
+      if (!engine) return null;
+      if (engine.ready) return engine;
+      return new Promise<EngineAdapter>((resolve, reject) => {
+        let settled = false;
+        let unsubReady = () => {};
+        let unsubFatal = () => {};
+        const cleanup = () => {
+          unsubReady();
+          unsubFatal();
+        };
+        unsubReady = engine.on('ready', () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(engine);
+        });
+        unsubFatal = engine.on('fatalError', ({ message }) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(message || 'Engine failed to boot'));
+        });
+        if (engine.ready && !settled) {
+          settled = true;
+          cleanup();
+          resolve(engine);
+        }
+      });
     };
 
     const unreg = commandRegistry.registerMany([
@@ -687,6 +718,76 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         },
       },
       {
+        id: 'tools.updatePcbFromSch',
+        labelKey: 'commands.updatePcbFromSch',
+        shortcut: 'F8',
+        category: 'Tools',
+        isEnabled: () => Boolean(findRelatedDoc('sch') && findRelatedDoc('pcb')),
+        run: async () => {
+          try {
+            const schDoc = findRelatedDoc('sch');
+            const pcbDoc = findRelatedDoc('pcb');
+            if (!schDoc || !pcbDoc) {
+              useTaskStore.getState().pushNotice(t('notices.updatePcbMissingDocs'), 'error');
+              return;
+            }
+
+            const rawSchEngine = await openDocument(schDoc);
+            const schEngine = await waitForEngineReady(rawSchEngine);
+            if (!schEngine || !schEngine.ready) {
+              throw new Error('Schematic engine is not ready');
+            }
+
+            const netlist = await schEngine.exportNetlist?.();
+            if (!netlist || !netlist.trim()) {
+              useTaskStore
+                .getState()
+                .pushNotice(t('notices.updatePcbFailed', { reason: 'Empty schematic netlist' }), 'error');
+              return;
+            }
+
+            const rawPcbEngine = await openDocument(pcbDoc);
+            const pcbEngine = await waitForEngineReady(rawPcbEngine);
+            if (!pcbEngine || !pcbEngine.ready) {
+              throw new Error('PCB engine is not ready');
+            }
+
+            const pcbWithUpdater = pcbEngine as EngineAdapter & {
+              updateFromNetlist?: (
+                netlistSexpr: string,
+              ) => Promise<{ ok: boolean; summary?: string; warnings?: string[] }>;
+            };
+            if (typeof pcbWithUpdater.updateFromNetlist !== 'function') {
+              useTaskStore.getState().pushNotice(t('notices.updatePcbUnsupported'), 'error');
+              return;
+            }
+
+            const res = await pcbWithUpdater.updateFromNetlist(netlist);
+            const warnSuffix = res.warnings?.length
+              ? ` (${res.warnings.slice(0, 2).join('; ')})`
+              : '';
+            if (res.ok) {
+              useTaskStore.getState().pushNotice(
+                t('notices.updatePcbSuccess', { summary: (res.summary || 'OK') + warnSuffix }),
+                'info',
+              );
+            } else {
+              useTaskStore.getState().pushNotice(
+                t('notices.updatePcbFailed', { reason: (res.summary || 'Unknown error') + warnSuffix }),
+                'error',
+              );
+            }
+          } catch (err) {
+            useTaskStore.getState().pushNotice(
+              t('notices.updatePcbFailed', {
+                reason: err instanceof Error ? err.message : String(err),
+              }),
+              'error',
+            );
+          }
+        },
+      },
+      {
         id: 'tools.commandPalette',
         labelKey: 'commands.commandPalette',
         shortcut: 'Ctrl+K',
@@ -778,6 +879,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         Home: 'view.zoomFit',
         Delete: 'edit.delete',
         F1: 'help.shortcuts',
+        F8: 'tools.updatePcbFromSch',
         KeyR: 'edit.rotate',
         KeyG: 'view.toggleGrid',
         Minus: 'view.zoomOut',

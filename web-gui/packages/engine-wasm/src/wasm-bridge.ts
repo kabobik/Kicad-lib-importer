@@ -97,8 +97,8 @@ export interface WasmBridgeModule {
   setTool(toolId: ToolId): void;
   cancelTool(): void;
   runAction(actionId: string): boolean;
-  placeSymbolJson(payloadJson: string, xMm?: number, yMm?: number): boolean;
-  placeFootprintJson(payloadJson: string, xMm?: number, yMm?: number): boolean;
+  placeSymbolJson(payloadJson: string, positionOrX?: string | number, yMm?: number): boolean;
+  placeFootprintJson(payloadJson: string, positionOrX?: string | number, yMm?: number): boolean;
 
   // Nets & Checks
   getNetsJson(): string; // JSON -> NetItem[]
@@ -109,6 +109,7 @@ export interface WasmBridgeModule {
   getMarkersJson(): string; // JSON -> ErcDrcMarker[]
   focusMarker(markerId: string): void;
   exportNetlist(): string;
+  updateBoardFromNetlist?(netlistSexpr: string): string;
 
   // History & Save
   isDirty(): boolean;

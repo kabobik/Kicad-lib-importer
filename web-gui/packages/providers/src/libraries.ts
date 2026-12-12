@@ -166,25 +166,261 @@ function renderFootprintSvg(kind: PreviewKind, footprintLibId: string): string {
   ].join('');
 }
 
+function escapeSexprString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 function buildDefaultSymbolSexpr(record: LibraryRecord): string {
+  const rawSymId = record.symbolLibId || record.id || record.name || 'Part';
+  const bareSymName = rawSymId.split(':').at(-1)?.trim() || 'Part';
+  const symName = escapeSexprString(bareSymName);
+  const refPrefix = escapeSexprString(record.refPrefix || 'U');
+  const value = escapeSexprString(record.name || bareSymName);
+  const footprint = escapeSexprString(record.footprintLibId || '');
   return [
-    `(symbol "${record.symbolLibId || record.id}"`,
-    `\t(property "Reference" "${record.refPrefix}" (at 0 2.54 0))`,
-    `\t(property "Value" "${record.name}" (at 0 -2.54 0))`,
-    `\t(property "Footprint" "${record.footprintLibId || ''}" (at 0 0 0))`,
+    '(kicad_symbol_lib',
+    '\t(version 20251024)',
+    '\t(generator "kicad_web_gui")',
+    '\t(generator_version "10.0")',
+    `\t(symbol "${symName}"`,
+    `\t\t(property "Reference" "${refPrefix}" (at 0 2.54 0) (effects (font (size 1.27 1.27))))`,
+    `\t\t(property "Value" "${value}" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))`,
+    `\t\t(property "Footprint" "${footprint}" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))`,
+    `\t\t(symbol "${symName}_1_1"`,
+    '\t\t\t(rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none)))',
+    '\t\t)',
+    '\t)',
     ')',
   ].join('\n');
 }
 
 function buildDefaultFootprintSexpr(record: LibraryRecord): string {
-  const fpName = record.footprintLibId || record.name;
+  const fpName = escapeSexprString(record.footprintLibId || record.name || 'Footprint');
+  const refPrefix = escapeSexprString(record.refPrefix || 'U');
+  const value = escapeSexprString(record.name || 'Footprint');
   return [
     `(footprint "${fpName}"`,
+    '\t(version 20260206)',
+    '\t(generator "kicad_web_gui")',
+    '\t(generator_version "10.0")',
     '\t(layer "F.Cu")',
-    `\t(property "Reference" "${record.refPrefix}**" (at 0 -3 0) (layer "F.SilkS"))`,
-    `\t(property "Value" "${record.name}" (at 0 3 0) (layer "F.Fab"))`,
-    '\t(pad "1" smd roundrect (at -1 0) (size 0.9 1.0) (layers "F.Cu" "F.Paste" "F.Mask"))',
-    '\t(pad "2" smd roundrect (at 1 0) (size 0.9 1.0) (layers "F.Cu" "F.Paste" "F.Mask"))',
+    `\t(property "Reference" "${refPrefix}**" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))`,
+    `\t(property "Value" "${value}" (at 0 3 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))`,
+    '\t(pad "1" smd roundrect (at -1 0) (size 0.9 1.0) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25))',
+    '\t(pad "2" smd roundrect (at 1 0) (size 0.9 1.0) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25))',
+    ')',
+  ].join('\n');
+}
+
+interface ExtractedSymbolBlock {
+  name: string;
+  rawBlock: string;
+  extendsName?: string;
+  properties: Map<string, string>;
+}
+
+function skipSexprWsAndComments(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ';') {
+      while (i < text.length && text[i] !== '\n') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readSexprAtomOrString(
+  text: string,
+  pos: number,
+): { value: string; quoted: boolean; nextPos: number } | null {
+  const start = skipSexprWsAndComments(text, pos);
+  if (start >= text.length) return null;
+  const ch = text[start];
+  if (ch === '"') {
+    let i = start + 1;
+    let out = '';
+    while (i < text.length) {
+      const c = text[i];
+      if (c === '\\' && i + 1 < text.length) {
+        const next = text[i + 1];
+        if (next === 'n') out += '\n';
+        else if (next === 't') out += '\t';
+        else if (next === 'r') out += '\r';
+        else out += next;
+        i += 2;
+        continue;
+      }
+      if (c === '"') {
+        return { value: out, quoted: true, nextPos: i + 1 };
+      }
+      out += c;
+      i++;
+    }
+    return { value: out, quoted: true, nextPos: i };
+  }
+  if (ch === '(' || ch === ')') {
+    return null;
+  }
+  let i = start;
+  while (i < text.length && !/[\s()";]/.test(text[i])) {
+    i++;
+  }
+  return { value: text.slice(start, i), quoted: false, nextPos: i };
+}
+
+function findMatchingSexprParen(text: string, openPos: number): number {
+  let depth = 0;
+  let i = openPos;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      i++;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === ';') {
+      while (i < text.length && text[i] !== '\n') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+    i++;
+  }
+  return text.length;
+}
+
+function parseTopLevelSymbolBlock(rawBlock: string, name: string): ExtractedSymbolBlock {
+  const properties = new Map<string, string>();
+  let extendsName: string | undefined;
+
+  const headTag = readSexprAtomOrString(rawBlock, 1);
+  const nameTok = headTag ? readSexprAtomOrString(rawBlock, headTag.nextPos) : null;
+  let p = nameTok ? nameTok.nextPos : rawBlock.length;
+
+  while (p < rawBlock.length - 1) {
+    p = skipSexprWsAndComments(rawBlock, p);
+    if (p >= rawBlock.length - 1 || rawBlock[p] === ')') break;
+    if (rawBlock[p] === '(') {
+      const end = findMatchingSexprParen(rawBlock, p);
+      const childTag = readSexprAtomOrString(rawBlock, p + 1);
+      if (childTag && !childTag.quoted) {
+        if (childTag.value === 'property') {
+          const keyTok = readSexprAtomOrString(rawBlock, childTag.nextPos);
+          const valTok = keyTok ? readSexprAtomOrString(rawBlock, keyTok.nextPos) : null;
+          if (keyTok && valTok) {
+            properties.set(keyTok.value, valTok.value);
+          }
+        } else if (childTag.value === 'extends') {
+          const extTok = readSexprAtomOrString(rawBlock, childTag.nextPos);
+          if (extTok && extTok.value) {
+            extendsName = extTok.value;
+          }
+        }
+      }
+      p = end;
+    } else {
+      const tok = readSexprAtomOrString(rawBlock, p);
+      p = tok ? tok.nextPos : p + 1;
+    }
+  }
+
+  return { name, rawBlock, extendsName, properties };
+}
+
+function extractSymbolBlocksFromKicadSym(text: string): ExtractedSymbolBlock[] {
+  const blocks: ExtractedSymbolBlock[] = [];
+  let pos = skipSexprWsAndComments(text, 0);
+  if (pos >= text.length || text[pos] !== '(') return blocks;
+
+  const rootEnd = findMatchingSexprParen(text, pos);
+  const rootTag = readSexprAtomOrString(text, pos + 1);
+  if (!rootTag || rootTag.quoted) return blocks;
+
+  if (rootTag.value === 'symbol') {
+    const nameTok = readSexprAtomOrString(text, rootTag.nextPos);
+    if (nameTok && nameTok.value && !/_\d+_\d+$/.test(nameTok.value)) {
+      blocks.push(parseTopLevelSymbolBlock(text.slice(pos, rootEnd), nameTok.value));
+    }
+    return blocks;
+  }
+
+  if (rootTag.value !== 'kicad_symbol_lib') return blocks;
+
+  pos = rootTag.nextPos;
+  while (pos < rootEnd - 1) {
+    pos = skipSexprWsAndComments(text, pos);
+    if (pos >= rootEnd - 1 || text[pos] === ')') break;
+    if (text[pos] === '(') {
+      const childEnd = findMatchingSexprParen(text, pos);
+      const childTag = readSexprAtomOrString(text, pos + 1);
+      if (childTag && !childTag.quoted && childTag.value === 'symbol') {
+        const nameTok = readSexprAtomOrString(text, childTag.nextPos);
+        if (nameTok && nameTok.value && !/_\d+_\d+$/.test(nameTok.value)) {
+          blocks.push(parseTopLevelSymbolBlock(text.slice(pos, childEnd), nameTok.value));
+        }
+      }
+      pos = childEnd;
+    } else {
+      const tok = readSexprAtomOrString(text, pos);
+      pos = tok ? tok.nextPos : pos + 1;
+    }
+  }
+
+  return blocks;
+}
+
+function buildWrappedSymbolLibSexpr(
+  symBlock: ExtractedSymbolBlock,
+  blocksByName: ReadonlyMap<string, ExtractedSymbolBlock>,
+): string {
+  const ordered: ExtractedSymbolBlock[] = [];
+  const visited = new Set<string>();
+  const collectAncestors = (cur: ExtractedSymbolBlock) => {
+    if (visited.has(cur.name)) return;
+    visited.add(cur.name);
+    if (cur.extendsName) {
+      const parent = blocksByName.get(cur.extendsName);
+      if (parent) {
+        collectAncestors(parent);
+      }
+    }
+    ordered.push(cur);
+  };
+  collectAncestors(symBlock);
+
+  return [
+    '(kicad_symbol_lib',
+    '\t(version 20251024)',
+    '\t(generator "kicad_web_gui")',
+    '\t(generator_version "10.0")',
+    ...ordered.map((b) => `\t${b.rawBlock}`),
     ')',
   ].join('\n');
 }
@@ -461,33 +697,60 @@ export class StandardLibraryProvider implements LibraryProvider {
       if (/\.kicad_sym$/i.test(path)) {
         const text = decoder.decode(bytes);
         const libName = (path.split('/').at(-1) ?? path).replace(/\.kicad_sym$/i, '');
-        const matches = text.matchAll(/\(symbol\s+"([^"]+)"/g);
-        for (const match of matches) {
-          const symName = match[1];
-          // Skip sub-unit symbols like STM32F072_0_1
-          if (/_\d+_\d+$/.test(symName)) continue;
+        const extractedBlocks = extractSymbolBlocksFromKicadSym(text);
+        const blocksByName = new Map<string, ExtractedSymbolBlock>();
+        for (const blk of extractedBlocks) {
+          if (!blocksByName.has(blk.name)) {
+            blocksByName.set(blk.name, blk);
+          }
+        }
+        const resolveProp = (blk: ExtractedSymbolBlock, key: string): string | undefined => {
+          const seenProps = new Set<string>();
+          let cur: ExtractedSymbolBlock | undefined = blk;
+          while (cur && !seenProps.has(cur.name)) {
+            seenProps.add(cur.name);
+            const val = cur.properties.get(key);
+            if (val !== undefined) return val;
+            cur = cur.extendsName ? blocksByName.get(cur.extendsName) : undefined;
+          }
+          return undefined;
+        };
+
+        for (const blk of extractedBlocks) {
+          const symName = blk.name;
           const id = `Project:${libName}:${symName}`;
           if (seen.has(id)) continue;
           seen.add(id);
-          const refMatch = text.match(/\(property\s+"Reference"\s+"([^"]+)"/);
-          const refPrefix = refMatch?.[1] || 'U';
+
+          const rawRef = resolveProp(blk, 'Reference')?.trim() || '';
+          const refPrefix = rawRef.replace(/\?+$/, '') || 'U';
+          const value = resolveProp(blk, 'Value')?.trim() || symName;
+          const footprint = resolveProp(blk, 'Footprint')?.trim() || '';
+          const desc =
+            resolveProp(blk, 'Description')?.trim() ||
+            resolveProp(blk, 'ki_description')?.trim() ||
+            `Project symbol from ${path}`;
+          const symbolData = buildWrappedSymbolLibSexpr(blk, blocksByName);
+
           parts.push({
             previewKind: inferPreviewKind(symName, refPrefix),
-            symbolData: text,
+            symbolData,
             record: {
               id,
               providerId: this.id,
               name: symName,
               refPrefix,
               symbolLibId: `${libName}:${symName}`,
+              ...(footprint ? { footprintLibId: footprint } : {}),
               fields: {
-                Description: `Project symbol from ${path}`,
-                'Part Number': symName,
+                Description: desc,
+                Value: value,
+                'Part Number': value,
                 ElementType: 'Project',
                 ElementSubType: 'Symbols',
                 Type: libName,
                 'Power/Voltage': '',
-                Footprint: '',
+                Footprint: footprint,
                 Scope: 'Project',
               },
             },

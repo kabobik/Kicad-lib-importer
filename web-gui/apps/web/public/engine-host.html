@@ -92,6 +92,44 @@
         }
       }
 
+      function normalizePositionJson(posOrX, yMm) {
+        if (typeof posOrX === 'string') {
+          const trimmed = posOrX.trim();
+          if (!trimmed) return '';
+          const parsed = safeJson(trimmed, null);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            typeof parsed.x === 'number' &&
+            typeof parsed.y === 'number' &&
+            Number.isFinite(parsed.x) &&
+            Number.isFinite(parsed.y)
+          ) {
+            return JSON.stringify({ x: parsed.x, y: parsed.y });
+          }
+          return '';
+        }
+        if (
+          typeof posOrX === 'number' &&
+          typeof yMm === 'number' &&
+          Number.isFinite(posOrX) &&
+          Number.isFinite(yMm)
+        ) {
+          return JSON.stringify({ x: posOrX, y: yMm });
+        }
+        if (
+          posOrX &&
+          typeof posOrX === 'object' &&
+          typeof posOrX.x === 'number' &&
+          typeof posOrX.y === 'number' &&
+          Number.isFinite(posOrX.x) &&
+          Number.isFinite(posOrX.y)
+        ) {
+          return JSON.stringify({ x: posOrX.x, y: posOrX.y });
+        }
+        return '';
+      }
+
       function frameFlagFor(kind) {
         if (kind === 'pcb') return '--frame=pcb';
         if (kind === 'fp') return '--frame=fpedit';
@@ -968,11 +1006,79 @@
               }
               return ok;
             },
-            placeSymbolJson() {
-              return Boolean(getMod()?.kicadTestRunAction?.('eeschema.DrawingTool.placeSymbol'));
+            placeSymbolJson(payloadJson, posOrX, yMm) {
+              const m = getMod();
+              if (!m) return false;
+              const rawPayload = typeof payloadJson === 'string' ? payloadJson : JSON.stringify(payloadJson || {});
+              const positionJson = normalizePositionJson(posOrX, yMm);
+              const payload = safeJson(rawPayload, {});
+              if (typeof m.kicadWebPlaceSymbol === 'function') {
+                const raw = m.kicadWebPlaceSymbol(rawPayload, positionJson);
+                if (raw === false) return false;
+                const parsed = typeof raw === 'string' ? safeJson(raw, null) : raw;
+                if (parsed && parsed.ok === false) return false;
+                if (parsed && (parsed.queued === true || parsed.interactive === true)) {
+                  return true;
+                }
+                dirty = true;
+                push('dirtyChanged', { dirty: true });
+                push('outlineChanged', { items: buildOutline() });
+                push('propertiesChanged', { context: buildProperties('selection') });
+                return true;
+              }
+              if (
+                typeof m.kicadPlaceImportedItem === 'function' &&
+                typeof payload?.symbolData === 'string' &&
+                payload.symbolData.trimStart().startsWith('(kicad_sch')
+              ) {
+                const raw = m.kicadPlaceImportedItem(payload.symbolData);
+                const parsed = typeof raw === 'string' ? safeJson(raw, null) : raw;
+                if (raw !== false && (!parsed || parsed.ok !== false)) {
+                  dirty = true;
+                  push('dirtyChanged', { dirty: true });
+                  push('outlineChanged', { items: buildOutline() });
+                  push('propertiesChanged', { context: buildProperties('selection') });
+                  return true;
+                }
+              }
+              return Boolean(m.kicadTestRunAction?.('eeschema.DrawingTool.placeSymbol'));
             },
-            placeFootprintJson() {
-              return Boolean(getMod()?.kicadTestRunAction?.('pcbnew.InteractiveEdit.addFootprint'));
+            placeFootprintJson(payloadJson, posOrX, yMm) {
+              const m = getMod();
+              if (!m) return false;
+              const rawPayload = typeof payloadJson === 'string' ? payloadJson : JSON.stringify(payloadJson || {});
+              const positionJson = normalizePositionJson(posOrX, yMm);
+              const payload = safeJson(rawPayload, {});
+              if (typeof m.kicadWebPlaceFootprint === 'function') {
+                const raw = m.kicadWebPlaceFootprint(rawPayload, positionJson);
+                if (raw === false) return false;
+                const parsed = typeof raw === 'string' ? safeJson(raw, null) : raw;
+                if (parsed && parsed.ok === false) return false;
+                if (parsed && (parsed.queued === true || parsed.interactive === true)) {
+                  return true;
+                }
+                dirty = true;
+                push('dirtyChanged', { dirty: true });
+                push('outlineChanged', { items: buildOutline() });
+                push('propertiesChanged', { context: buildProperties('selection') });
+                return true;
+              }
+              const fpTrimmed = typeof payload?.footprintData === 'string' ? payload.footprintData.trimStart() : '';
+              if (
+                typeof m.kicadPlaceImportedItem === 'function' &&
+                (fpTrimmed.startsWith('(footprint') || fpTrimmed.startsWith('(module'))
+              ) {
+                const raw = m.kicadPlaceImportedItem(payload.footprintData);
+                const parsed = typeof raw === 'string' ? safeJson(raw, null) : raw;
+                if (raw !== false && (!parsed || parsed.ok !== false)) {
+                  dirty = true;
+                  push('dirtyChanged', { dirty: true });
+                  push('outlineChanged', { items: buildOutline() });
+                  push('propertiesChanged', { context: buildProperties('selection') });
+                  return true;
+                }
+              }
+              return Boolean(m.kicadTestRunAction?.('pcbnew.InteractiveEdit.addFootprint'));
             },
             getNetsJson() {
               const m = getMod();
@@ -1056,7 +1162,30 @@
                 marker.instancePath ? String(marker.instancePath) : '',
               );
             },
-            exportNetlist() { return ''; },
+            exportNetlist() {
+              const m = getMod();
+              if (!m) return '';
+              if (typeof m.kicadWebExportNetlist === 'function') {
+                return String(m.kicadWebExportNetlist() || '');
+              }
+              return '';
+            },
+            updateBoardFromNetlist(netlistSexpr) {
+              const m = getMod();
+              if (!m || typeof m.kicadWebUpdateBoardFromNetlist !== 'function') {
+                return JSON.stringify({ ok: false, summary: 'kicadWebUpdateBoardFromNetlist unavailable' });
+              }
+              const raw = String(m.kicadWebUpdateBoardFromNetlist(String(netlistSexpr || '')) || '');
+              const parsed = safeJson(raw, null);
+              if (parsed && parsed.ok && parsed.changed !== false) {
+                dirty = true;
+                push('dirtyChanged', { dirty: true });
+                push('outlineChanged', { items: buildOutline() });
+                push('appearanceChanged', { state: buildAppearance() });
+                push('propertiesChanged', { context: buildProperties('selection') });
+              }
+              return raw || JSON.stringify({ ok: false });
+            },
             isDirty() {
               return dirty || document.title.startsWith('*');
             },

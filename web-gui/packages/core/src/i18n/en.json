@@ -59,6 +59,7 @@
     "gotoSch": "Open Project Schematic",
     "gotoSym": "Open Symbol Editor",
     "gotoFp": "Open Footprint Editor",
+    "updatePcbFromSch": "Update PCB from Schematic",
     "preferences": "View Settings…",
     "shortcuts": "Keyboard Shortcuts…",
     "switchLocale": "Switch Language (EN / RU)"
@@ -326,6 +327,10 @@
     "savedBrowser": "Changes saved in workspace",
     "savedDisk": "Changes written to disk",
     "exportedZip": "Project exported as ZIP archive",
-    "crossProbed": "Cross-probed to {target}"
+    "crossProbed": "Cross-probed to {target}",
+    "updatePcbSuccess": "PCB updated from schematic: {summary}",
+    "updatePcbFailed": "Failed to update PCB from schematic: {reason}",
+    "updatePcbMissingDocs": "Open a project containing both a schematic and a PCB to update.",
+    "updatePcbUnsupported": "Current PCB engine does not support netlist updates."
   }
 }

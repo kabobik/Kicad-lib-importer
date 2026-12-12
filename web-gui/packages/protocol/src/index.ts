@@ -291,6 +291,7 @@ export interface EngineAdapter {
   getStatus(): EngineStatus;
   setChrome?(visible: boolean): Promise<void>;
   exportNetlist?(): Promise<string>;
+  updateFromNetlist?(netlistSexpr: string): Promise<{ ok: boolean; summary?: string; warnings?: string[] }>;
 
   // Nets, ERC/DRC & Cross-Probing
   getNets(): Promise<NetItem[]>;

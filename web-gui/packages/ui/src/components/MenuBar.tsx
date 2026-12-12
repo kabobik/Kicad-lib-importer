@@ -148,6 +148,8 @@ export const MenuBar: React.FC = () => {
           { id: 'tools.gotoSym', labelKey: 'commands.gotoSym' },
           { id: 'tools.gotoFp', labelKey: 'commands.gotoFp' },
           null,
+          { id: 'tools.updatePcbFromSch', labelKey: 'commands.updatePcbFromSch', shortcut: 'F8' },
+          null,
           { id: 'tools.commandPalette', labelKey: 'commands.commandPalette', shortcut: 'Ctrl+K' },
         ],
       });

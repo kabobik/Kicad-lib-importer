@@ -197,6 +197,7 @@ export class WasmEngineAdapter implements EngineAdapter {
   private cachedOutline: EngineOutlineItem[] = [];
   private cachedTools: ToolDef[] = [];
   private cachedMarkers: ErcDrcMarker[] = [];
+  private bridgePushCount = 0;
 
   private readonly listeners = new Map<
     keyof EngineEventMap,
@@ -268,12 +269,25 @@ export class WasmEngineAdapter implements EngineAdapter {
       case 'selectionChanged':
       case 'propertiesChanged':
       case 'appearanceChanged':
+        this.bridgePushCount += 1;
+        this.emit(eventName, payload as EngineEventMap[typeof eventName]);
+        break;
       case 'toolChanged':
-      case 'dirtyChanged':
       case 'historyChanged':
       case 'crossProbe':
         this.emit(eventName, payload as EngineEventMap[typeof eventName]);
         break;
+      case 'dirtyChanged': {
+        this.bridgePushCount += 1;
+        this.emit('dirtyChanged', payload as EngineEventMap['dirtyChanged']);
+        if (this.bridge) {
+          this.emit('historyChanged', {
+            canUndo: this.bridge.canUndo(),
+            canRedo: this.bridge.canRedo(),
+          });
+        }
+        break;
+      }
       case 'statusChanged': {
         const status = payload as EngineStatus;
         this.cachedStatus = status;
@@ -283,6 +297,7 @@ export class WasmEngineAdapter implements EngineAdapter {
       case 'outlineChanged': {
         const out = payload as { items: EngineOutlineItem[] };
         if (Array.isArray(out?.items)) {
+          this.bridgePushCount += 1;
           this.cachedOutline = out.items;
           this.emit('outlineChanged', out);
         }
@@ -613,14 +628,22 @@ export class WasmEngineAdapter implements EngineAdapter {
     positionMm?: { x: number; y: number },
   ): Promise<void> {
     const bridge = this.requireBridge();
-    const ok = bridge.placeSymbolJson(JSON.stringify(payload), positionMm?.x, positionMm?.y);
+    const wasDirty = bridge.isDirty();
+    const pushCountBefore = this.bridgePushCount;
+    const positionJson =
+      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y)
+        ? JSON.stringify({ x: positionMm.x, y: positionMm.y })
+        : '';
+    const ok = bridge.placeSymbolJson(JSON.stringify(payload), positionJson);
     if (!ok) {
       throw new Error(`KiCad could not place symbol ${payload.recordId}`);
     }
-    this.refreshCaches();
-    this.emit('outlineChanged', { items: this.cachedOutline });
-    this.emit('dirtyChanged', { dirty: bridge.isDirty() });
-    this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    if (this.bridgePushCount === pushCountBefore && !wasDirty && bridge.isDirty()) {
+      this.refreshCaches();
+      this.emit('outlineChanged', { items: this.cachedOutline });
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    }
   }
 
   async placeFootprint(
@@ -628,14 +651,22 @@ export class WasmEngineAdapter implements EngineAdapter {
     positionMm?: { x: number; y: number },
   ): Promise<void> {
     const bridge = this.requireBridge();
-    const ok = bridge.placeFootprintJson(JSON.stringify(payload), positionMm?.x, positionMm?.y);
+    const wasDirty = bridge.isDirty();
+    const pushCountBefore = this.bridgePushCount;
+    const positionJson =
+      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y)
+        ? JSON.stringify({ x: positionMm.x, y: positionMm.y })
+        : '';
+    const ok = bridge.placeFootprintJson(JSON.stringify(payload), positionJson);
     if (!ok) {
       throw new Error(`KiCad could not place footprint ${payload.recordId}`);
     }
-    this.refreshCaches();
-    this.emit('outlineChanged', { items: this.cachedOutline });
-    this.emit('dirtyChanged', { dirty: bridge.isDirty() });
-    this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    if (this.bridgePushCount === pushCountBefore && !wasDirty && bridge.isDirty()) {
+      this.refreshCaches();
+      this.emit('outlineChanged', { items: this.cachedOutline });
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    }
   }
 
   zoomBy(factor: number): void {
@@ -669,6 +700,39 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async exportNetlist(): Promise<string> {
     return this.requireBridge().exportNetlist();
+  }
+
+  async updateFromNetlist(
+    netlistSexpr: string,
+  ): Promise<{ ok: boolean; summary?: string; warnings?: string[] }> {
+    const bridge = this.requireBridge();
+    if (typeof bridge.updateBoardFromNetlist !== 'function') {
+      return { ok: false, summary: 'Bridge does not support updateBoardFromNetlist.' };
+    }
+    const pushCountBefore = this.bridgePushCount;
+    const raw = bridge.updateBoardFromNetlist(netlistSexpr);
+    const parsed = parseJson<{
+      ok?: boolean;
+      changed?: boolean;
+      summary?: string;
+      error?: string;
+      warnings?: string[];
+    }>(raw, { ok: false, error: 'Invalid netlist update response' });
+    const ok = Boolean(parsed.ok);
+    if (ok) {
+      this.refreshCaches();
+      if (parsed.changed !== false && this.bridgePushCount === pushCountBefore) {
+        this.emit('outlineChanged', { items: this.cachedOutline });
+        this.emit('appearanceChanged', { state: await this.getAppearance() });
+        this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+        this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+      }
+    }
+    return {
+      ok,
+      summary: parsed.summary ?? parsed.error,
+      warnings: Array.isArray(parsed.warnings) ? parsed.warnings : undefined,
+    };
   }
 
   async getNets(): Promise<NetItem[]> {
