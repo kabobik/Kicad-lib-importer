@@ -103,6 +103,7 @@ export interface WasmBridgeModule {
   // Nets & Checks
   getNetsJson(): string; // JSON -> NetItem[]
   highlightNet(netName: string | null): void;
+  resolveCrossProbeIds?(itemIdsJson: string): string;
   runERCJson(): Promise<string>; // JSON -> ErcDrcMarker[]
   runDRCJson(): Promise<string>; // JSON -> ErcDrcMarker[]
   getMarkersJson(): string; // JSON -> ErcDrcMarker[]

@@ -136,6 +136,127 @@
           let dirty = false;
           let lastLayersJson = null;
           let lastSelectionSig = '';
+          let currentInstancePath = '/';
+          let lastMarkers = [];
+          const pendingMarkerResolvers = [];
+          const pendingAppearance = {
+            activeLayerId: null,
+            inactiveLayerMode: null,
+            layerVisibility: new Map(),
+            objectVisibility: new Map(),
+            objectOpacity: new Map(),
+            netPatches: new Map(),
+          };
+
+          const pendingGrid = {
+            visible: null,
+            stepMm: null,
+          };
+
+          function clearPendingAppearance() {
+            pendingAppearance.activeLayerId = null;
+            pendingAppearance.inactiveLayerMode = null;
+            pendingAppearance.layerVisibility.clear();
+            pendingAppearance.objectVisibility.clear();
+            pendingAppearance.objectOpacity.clear();
+            pendingAppearance.netPatches.clear();
+          }
+
+          function clearPendingGrid() {
+            pendingGrid.visible = null;
+            pendingGrid.stepMm = null;
+          }
+
+          function syncLayerCanonicalMap(m) {
+            if (!isBoard || !m || typeof m.kicadLayersGetState !== 'function') return null;
+            const raw = m.kicadLayersGetState() || lastLayersJson;
+            if (!raw) return null;
+            const parsed = safeJson(raw, null);
+            if (!parsed || !Array.isArray(parsed.layers)) return null;
+            layerCanonicalToId.clear();
+            for (const l of parsed.layers) {
+              const canonical = l.canonical || l.name || String(l.id);
+              layerCanonicalToId.set(canonical, l.id);
+              layerCanonicalToId.set(String(l.id), l.id);
+            }
+            return parsed;
+          }
+
+          function awaitMarkersRun(triggerFn) {
+            const m = getMod();
+            if (!m || typeof triggerFn !== 'function') {
+              return Promise.resolve('[]');
+            }
+            return new Promise((resolve) => {
+              let settled = false;
+              const finish = (jsonStr) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                const idx = pendingMarkerResolvers.indexOf(onMarkers);
+                if (idx >= 0) pendingMarkerResolvers.splice(idx, 1);
+                resolve(jsonStr);
+              };
+              const onMarkers = (jsonStr) => finish(jsonStr);
+              const timer = setTimeout(() => finish('[]'), 15000);
+              pendingMarkerResolvers.push(onMarkers);
+              let ok = false;
+              try {
+                ok = Boolean(triggerFn(m));
+              } catch {
+                ok = false;
+              }
+              if (!ok) {
+                finish('[]');
+              }
+            });
+          }
+
+          function applyPendingAppearance(state) {
+            const next = {
+              ...state,
+              layers: Array.isArray(state.layers) ? state.layers.slice() : [],
+              objects: Array.isArray(state.objects) ? state.objects.slice() : [],
+              nets: Array.isArray(state.nets) ? state.nets.slice() : [],
+            };
+            if (pendingAppearance.inactiveLayerMode) {
+              next.inactiveLayerMode = pendingAppearance.inactiveLayerMode;
+            }
+            if (pendingAppearance.activeLayerId) {
+              next.activeLayerId = pendingAppearance.activeLayerId;
+              activeLayerName = pendingAppearance.activeLayerId;
+            }
+            if (pendingAppearance.activeLayerId || pendingAppearance.layerVisibility.size > 0) {
+              next.layers = next.layers.map((l) => ({
+                ...l,
+                visible: pendingAppearance.layerVisibility.has(l.id)
+                  ? pendingAppearance.layerVisibility.get(l.id)
+                  : Boolean(l.visible),
+                active: pendingAppearance.activeLayerId
+                  ? l.id === pendingAppearance.activeLayerId
+                  : Boolean(l.active),
+              }));
+            }
+            if (pendingAppearance.objectVisibility.size > 0 || pendingAppearance.objectOpacity.size > 0) {
+              next.objects = next.objects.map((o) => {
+                const updated = { ...o };
+                if (pendingAppearance.objectVisibility.has(o.id)) {
+                  updated.visible = pendingAppearance.objectVisibility.get(o.id);
+                }
+                if (pendingAppearance.objectOpacity.has(o.id) && typeof updated.opacity === 'number') {
+                  updated.opacity = pendingAppearance.objectOpacity.get(o.id);
+                }
+                return updated;
+              });
+            }
+            if (pendingAppearance.netPatches.size > 0) {
+              next.nets = next.nets.map((n) => {
+                const patch = pendingAppearance.netPatches.get(n.name);
+                return patch ? { ...n, ...patch } : n;
+              });
+            }
+            return next;
+          }
 
           function syncSelectionFromEngine(force = false) {
             const m = getMod();
@@ -172,8 +293,26 @@
             throw new Error(msg);
           }
 
-          function buildAppearance() {
+          function buildAppearance(preParsed) {
             const m = getMod();
+            if (preParsed || (m && typeof m.kicadWebGetAppearance === 'function')) {
+              const live = preParsed || safeJson(m.kicadWebGetAppearance(), null);
+              if (live && typeof live === 'object' && live.editorKind) {
+                if (isBoard) {
+                  syncLayerCanonicalMap(m);
+                }
+                if (typeof live.activeLayerId === 'string' && live.activeLayerId) {
+                  activeLayerName = live.activeLayerId;
+                }
+                if (Array.isArray(live.objects)) {
+                  const gridObj = live.objects.find((o) => o && o.id === 'grid');
+                  if (gridObj && typeof gridObj.visible === 'boolean' && pendingGrid.visible === null) {
+                    gridVisible = gridObj.visible;
+                  }
+                }
+                return applyPendingAppearance(live);
+              }
+            }
             if (isBoard && m && typeof m.kicadLayersGetState === 'function') {
               const raw = lastLayersJson || m.kicadLayersGetState();
               const parsed = safeJson(raw, { active: 0, layers: [] });
@@ -192,7 +331,7 @@
                   active: l.id === parsed.active,
                 });
               }
-              return {
+              return applyPendingAppearance({
                 editorKind: kind,
                 supportsLayers: true,
                 supportsOpacity: false,
@@ -204,28 +343,36 @@
                   { id: 'grid', label: 'Grid', visible: gridVisible },
                 ],
                 nets: [],
-              };
+              });
             }
-            return {
+            return applyPendingAppearance({
               editorKind: kind,
               supportsLayers: false,
               supportsOpacity: false,
-              supportsNetsTab: false,
+              supportsNetsTab: kind === 'sch',
               layers: [],
               objects: [
                 { id: 'grid', label: 'Grid', visible: gridVisible },
               ],
               nets: [],
-            };
+            });
           }
 
           function syncGridFromEngine() {
             const m = getMod();
-            if (!m || typeof m.kicadWebGetGrid !== 'function') return;
-            const g = safeJson(m.kicadWebGetGrid(), null);
-            if (!g) return;
-            if (typeof g.visible === 'boolean') gridVisible = g.visible;
-            if (typeof g.stepMm === 'number' && g.stepMm > 0) gridStepMm = g.stepMm;
+            if (m && typeof m.kicadWebGetGrid === 'function') {
+              const g = safeJson(m.kicadWebGetGrid(), null);
+              if (g) {
+                if (typeof g.visible === 'boolean') gridVisible = g.visible;
+                if (typeof g.stepMm === 'number' && g.stepMm > 0) gridStepMm = g.stepMm;
+              }
+            }
+            if (typeof pendingGrid.visible === 'boolean') {
+              gridVisible = pendingGrid.visible;
+            }
+            if (typeof pendingGrid.stepMm === 'number' && pendingGrid.stepMm > 0) {
+              gridStepMm = pendingGrid.stepMm;
+            }
           }
 
           function buildStatus() {
@@ -358,8 +505,25 @@
               },
               onLayersState(jsonStr) {
                 lastLayersJson = jsonStr;
+                clearPendingAppearance();
                 push('appearanceChanged', { state: buildAppearance() });
                 push('statusChanged', buildStatus());
+              },
+              onAppearanceState(jsonStr) {
+                clearPendingAppearance();
+                const parsed = safeJson(jsonStr, null);
+                push('appearanceChanged', { state: buildAppearance(parsed) });
+                push('statusChanged', buildStatus());
+              },
+              onMarkersState(jsonStr) {
+                const parsed = safeJson(jsonStr, []);
+                lastMarkers = Array.isArray(parsed) ? parsed : [];
+                const serialized = JSON.stringify(lastMarkers);
+                push('markersChanged', { markers: lastMarkers });
+                const waiters = pendingMarkerResolvers.splice(0, pendingMarkerResolvers.length);
+                for (const resolve of waiters) {
+                  try { resolve(serialized); } catch {}
+                }
               },
               onSelection() {
                 syncSelectionFromEngine(true);
@@ -372,6 +536,8 @@
                 push('propertiesChanged', { context: (ctx && ctx.title) ? ctx : buildProperties('selection') });
               },
               onGridState(jsonStr) {
+                clearPendingAppearance();
+                clearPendingGrid();
                 const g = safeJson(jsonStr, null);
                 if (g) {
                   if (typeof g.visible === 'boolean') gridVisible = g.visible;
@@ -395,11 +561,31 @@
               },
               onSheetChanged(file) {
                 currentSheetFile = (file || '').startsWith(WORK_ROOT) ? file.slice(WORK_ROOT.length) : (file || '');
-                push('sheetChanged', { instancePath: '/', file: currentSheetFile });
+                const m = getMod();
+                if (!isBoard && m && typeof m.kicadSheetsGetTree === 'function') {
+                  const tree = safeJson(m.kicadSheetsGetTree(), null);
+                  if (tree && typeof tree.current === 'string' && tree.current) {
+                    currentInstancePath = tree.current;
+                  }
+                }
+                push('sheetChanged', { instancePath: currentInstancePath || '/', file: currentSheetFile });
                 push('outlineChanged', { items: buildOutline() });
                 push('propertiesChanged', { context: buildProperties() });
               },
-              onSheetsState() {
+              onSheetsState(jsonStr) {
+                const parsed = safeJson(jsonStr, null);
+                if (parsed && typeof parsed.current === 'string' && parsed.current) {
+                  currentInstancePath = parsed.current;
+                  const match = Array.isArray(parsed.sheets)
+                    ? parsed.sheets.find((s) => s && s.path === parsed.current)
+                    : null;
+                  if (match && typeof match.file === 'string' && match.file) {
+                    currentSheetFile = match.file.startsWith(WORK_ROOT)
+                      ? match.file.slice(WORK_ROOT.length)
+                      : match.file;
+                  }
+                  push('sheetChanged', { instancePath: currentInstancePath, file: currentSheetFile || entryFile });
+                }
                 push('hierarchyChanged', { roots: buildSheets() });
               },
             };
@@ -522,6 +708,12 @@
               const scheduleSync = () => setTimeout(() => syncSelectionFromEngine(false), 60);
               window.addEventListener('mouseup', scheduleSync, true);
               window.addEventListener('keyup', scheduleSync, true);
+              if (!isBoard && typeof m.kicadSheetsGetTree === 'function') {
+                const initTree = safeJson(m.kicadSheetsGetTree(), null);
+                if (initTree && typeof initTree.current === 'string' && initTree.current) {
+                  currentInstancePath = initTree.current;
+                }
+              }
               loadingEl.hidden = true;
               push('appearanceChanged', { state: buildAppearance() });
               push('hierarchyChanged', { roots: buildSheets() });
@@ -531,6 +723,10 @@
             },
             closeDocument() {
               eventHandler = null;
+              const waiters = pendingMarkerResolvers.splice(0, pendingMarkerResolvers.length);
+              for (const resolve of waiters) {
+                try { resolve('[]'); } catch {}
+              }
             },
             isBusy() {
               return Boolean(getMod()?.kicadOpenFileBusy?.());
@@ -553,7 +749,28 @@
               }
               window.dispatchEvent(new Event('resize'));
             },
-            screenToWorldMm() {
+            screenToWorldMm(viewportX, viewportY) {
+              if (
+                typeof viewportX !== 'number' ||
+                typeof viewportY !== 'number' ||
+                !Number.isFinite(viewportX) ||
+                !Number.isFinite(viewportY)
+              ) {
+                return null;
+              }
+              const m = getMod();
+              if (!m || typeof m.kicadWebScreenToWorldMm !== 'function') return null;
+              const raw = m.kicadWebScreenToWorldMm(viewportX, viewportY);
+              const pt = typeof raw === 'string' ? safeJson(raw, null) : raw;
+              if (
+                pt &&
+                typeof pt.x === 'number' &&
+                typeof pt.y === 'number' &&
+                Number.isFinite(pt.x) &&
+                Number.isFinite(pt.y)
+              ) {
+                return { x: pt.x, y: pt.y };
+              }
               return null;
             },
             zoomBy(factor) {
@@ -564,11 +781,17 @@
             },
             setGrid(visible, stepMm) {
               gridVisible = Boolean(visible);
+              pendingGrid.visible = gridVisible;
               const nextStep = typeof stepMm === 'number' && stepMm > 0 ? stepMm : -1;
-              if (nextStep > 0) gridStepMm = nextStep;
+              if (nextStep > 0) {
+                gridStepMm = nextStep;
+                pendingGrid.stepMm = nextStep;
+              }
               const m = getMod();
               if (m && typeof m.kicadWebSetGrid === 'function') {
-                m.kicadWebSetGrid(gridVisible, nextStep);
+                if (m.kicadWebSetGrid(gridVisible, nextStep) === false) {
+                  clearPendingGrid();
+                }
               } else {
                 m?.kicadTestRunAction?.('common.Control.toggleGrid');
               }
@@ -585,7 +808,21 @@
               return Boolean(m.kicadSheetsEnter(instancePath));
             },
             select(idsJson) {
-              getMod()?.kicadPluginSelectItems?.(idsJson);
+              const m = getMod();
+              if (!m) return;
+              let targetIdsJson = typeof idsJson === 'string' ? idsJson : JSON.stringify(idsJson || []);
+              if (isBoard && typeof m.kicadWebMapIdsForBoardSelect === 'function') {
+                targetIdsJson = m.kicadWebMapIdsForBoardSelect(targetIdsJson) || targetIdsJson;
+              }
+              m.kicadPluginSelectItems?.(targetIdsJson);
+            },
+            resolveCrossProbeIds(idsJson) {
+              const raw = typeof idsJson === 'string' ? idsJson : JSON.stringify(idsJson || []);
+              const m = getMod();
+              if (isBoard && m && typeof m.kicadWebResolveCrossProbeIds === 'function') {
+                return m.kicadWebResolveCrossProbeIds(raw) || raw;
+              }
+              return raw;
             },
             getOutlineJson() {
               return JSON.stringify(buildOutline());
@@ -613,32 +850,93 @@
               return JSON.stringify(buildAppearance());
             },
             setLayerVisible(layerId, visible) {
-              const numeric = layerCanonicalToId.get(layerId);
-              if (typeof numeric === 'number') {
-                getMod()?.kicadLayersSetVisible?.(numeric, Boolean(visible));
+              const vis = Boolean(visible);
+              let numeric = layerCanonicalToId.get(layerId);
+              if (typeof numeric !== 'number') {
+                syncLayerCanonicalMap(getMod());
+                numeric = layerCanonicalToId.get(layerId);
+              }
+              const m = getMod();
+              if (typeof numeric === 'number' && m && typeof m.kicadLayersSetVisible === 'function') {
+                if (m.kicadLayersSetVisible(numeric, vis) !== false) {
+                  pendingAppearance.layerVisibility.set(layerId, vis);
+                }
               }
             },
             setActiveLayer(layerId) {
-              const numeric = layerCanonicalToId.get(layerId);
-              if (typeof numeric === 'number') {
-                activeLayerName = layerId;
-                getMod()?.kicadLayersSetActive?.(numeric);
+              let numeric = layerCanonicalToId.get(layerId);
+              if (typeof numeric !== 'number') {
+                syncLayerCanonicalMap(getMod());
+                numeric = layerCanonicalToId.get(layerId);
+              }
+              const m = getMod();
+              if (typeof numeric === 'number' && m && typeof m.kicadLayersSetActive === 'function') {
+                if (m.kicadLayersSetActive(numeric) !== false) {
+                  activeLayerName = layerId;
+                  pendingAppearance.activeLayerId = layerId;
+                }
               }
             },
-            setInactiveLayerMode() {},
+            setInactiveLayerMode(mode) {
+              const normalized = mode === 'dim' || mode === 'hide' ? mode : 'normal';
+              const m = getMod();
+              if (m && typeof m.kicadWebSetInactiveLayerMode === 'function') {
+                if (m.kicadWebSetInactiveLayerMode(normalized) !== false) {
+                  pendingAppearance.inactiveLayerMode = normalized;
+                }
+              }
+            },
             setObjectVisible(objectId, visible) {
+              const vis = Boolean(visible);
+              const m = getMod();
+              if (m && typeof m.kicadWebSetObjectVisible === 'function') {
+                if (m.kicadWebSetObjectVisible(String(objectId), vis) !== false) {
+                  pendingAppearance.objectVisibility.set(objectId, vis);
+                  if (objectId === 'grid') {
+                    gridVisible = vis;
+                    pendingGrid.visible = vis;
+                  }
+                }
+                return;
+              }
               if (objectId === 'grid') {
-                gridVisible = Boolean(visible);
-                const m = getMod();
+                gridVisible = vis;
+                pendingGrid.visible = vis;
+                pendingAppearance.objectVisibility.set('grid', vis);
                 if (m && typeof m.kicadWebSetGrid === 'function') {
-                  m.kicadWebSetGrid(gridVisible, -1);
+                  if (m.kicadWebSetGrid(gridVisible, -1) === false) {
+                    clearPendingGrid();
+                  }
                 } else {
                   m?.kicadTestRunAction?.('common.Control.toggleGrid');
                 }
               }
             },
-            setObjectOpacity() {},
-            setNetAppearanceJson() {},
+            setObjectOpacity(objectId, opacity) {
+              const clamped = Math.max(0, Math.min(100, Math.round(Number(opacity) || 0)));
+              const m = getMod();
+              if (m && typeof m.kicadWebSetObjectOpacity === 'function') {
+                if (m.kicadWebSetObjectOpacity(String(objectId), clamped) !== false) {
+                  pendingAppearance.objectOpacity.set(objectId, clamped);
+                }
+              }
+            },
+            setNetAppearanceJson(netName, patchJson) {
+              const rawPatch = typeof patchJson === 'string' ? patchJson : JSON.stringify(patchJson || {});
+              const m = getMod();
+              if (m && typeof m.kicadWebSetNetAppearance === 'function') {
+                if (m.kicadWebSetNetAppearance(String(netName), rawPatch) !== false) {
+                  const patch = typeof patchJson === 'string' ? safeJson(patchJson, null) : patchJson;
+                  if (patch && typeof patch === 'object') {
+                    const prev = pendingAppearance.netPatches.get(netName) || {};
+                    const next = { ...prev };
+                    if (typeof patch.color === 'string') next.color = patch.color;
+                    if (typeof patch.ratsnestVisible === 'boolean') next.ratsnestVisible = patch.ratsnestVisible;
+                    pendingAppearance.netPatches.set(netName, next);
+                  }
+                }
+              }
+            },
             getAvailableToolsJson() {
               return JSON.stringify([
                 { id: 'select', label: 'Select', shortcut: 'Esc', icon: 'select', group: 'nav' },
@@ -663,7 +961,12 @@
                 getMod()?.kicadShow3DViewer?.();
                 return true;
               }
-              return Boolean(getMod()?.kicadTestRunAction?.(actionId));
+              const ok = Boolean(getMod()?.kicadTestRunAction?.(actionId));
+              if (ok && actionId === 'common.Control.toggleGrid') {
+                gridVisible = !gridVisible;
+                pendingGrid.visible = gridVisible;
+              }
+              return ok;
             },
             placeSymbolJson() {
               return Boolean(getMod()?.kicadTestRunAction?.('eeschema.DrawingTool.placeSymbol'));
@@ -672,26 +975,87 @@
               return Boolean(getMod()?.kicadTestRunAction?.('pcbnew.InteractiveEdit.addFootprint'));
             },
             getNetsJson() {
-              if (!isBoard && getMod()?.kicadSheetNets) {
-                const raw = safeJson(getMod().kicadSheetNets(), []);
+              const m = getMod();
+              if (!m) return '[]';
+              if (isBoard) {
+                return typeof m.kicadWebGetNets === 'function' ? (m.kicadWebGetNets() || '[]') : '[]';
+              }
+              if (typeof m.kicadSheetNets === 'function') {
+                const raw = safeJson(m.kicadSheetNets(), []);
+                const sheet = currentSheetFile || entryFile;
                 if (Array.isArray(raw)) {
-                  return JSON.stringify(raw.map((n) => ({
-                    name: typeof n === 'string' ? n : (n.name || ''),
-                    netClass: 'Default',
-                    trackLengthMm: 0,
-                    viaCount: 0,
-                    padCount: 0,
-                    pins: [],
-                  })));
+                  return JSON.stringify(raw.map((n) => {
+                    if (typeof n === 'string') {
+                      return {
+                        name: n,
+                        netClass: 'Default',
+                        trackLengthMm: 0,
+                        viaCount: 0,
+                        padCount: 0,
+                        pins: [],
+                      };
+                    }
+                    const rawPins = Array.isArray(n?.pins) ? n.pins : [];
+                    const mappedPins = rawPins.map((p) => ({
+                      sheetPath: sheet,
+                      sheetName: sheet,
+                      itemId: p?.uuid || '',
+                      ref: p?.ref || '',
+                      pinNumber: p?.pin || '',
+                      signal: p?.name || '',
+                    }));
+                    return {
+                      name: n?.net || n?.name || '',
+                      netClass: 'Default',
+                      trackLengthMm: 0,
+                      viaCount: 0,
+                      padCount: mappedPins.length,
+                      pins: mappedPins,
+                    };
+                  }));
                 }
               }
               return '[]';
             },
-            highlightNet() {},
-            async runERCJson() { return '[]'; },
-            async runDRCJson() { return '[]'; },
-            getMarkersJson() { return '[]'; },
-            focusMarker() {},
+            highlightNet(netName) {
+              getMod()?.kicadWebHighlightNet?.(netName ? String(netName) : '');
+            },
+            runERCJson() {
+              if (isBoard) return Promise.resolve('[]');
+              return awaitMarkersRun((m) => typeof m.kicadWebRunERC === 'function' && m.kicadWebRunERC());
+            },
+            runDRCJson() {
+              if (!isBoard) return Promise.resolve('[]');
+              return awaitMarkersRun((m) => typeof m.kicadWebRunDRC === 'function' && m.kicadWebRunDRC());
+            },
+            getMarkersJson() {
+              const m = getMod();
+              if (m && typeof m.kicadWebGetMarkers === 'function') {
+                const raw = m.kicadWebGetMarkers();
+                const parsed = safeJson(raw, null);
+                if (Array.isArray(parsed)) {
+                  lastMarkers = parsed;
+                  return JSON.stringify(lastMarkers);
+                }
+              }
+              return JSON.stringify(lastMarkers);
+            },
+            focusMarker(markerId) {
+              const m = getMod();
+              if (!m || typeof m.kicadWebFocusMarker !== 'function') return;
+              let marker = lastMarkers.find((mk) => mk && mk.id === markerId);
+              if (!marker) {
+                this.getMarkersJson();
+                marker = lastMarkers.find((mk) => mk && mk.id === markerId);
+              }
+              if (!marker) return;
+              m.kicadWebFocusMarker(
+                Number(marker.xMm) || 0,
+                Number(marker.yMm) || 0,
+                JSON.stringify(Array.isArray(marker.itemIds) ? marker.itemIds : []),
+                marker.instancePath ? String(marker.instancePath) : '',
+              );
+            },
             exportNetlist() { return ''; },
             isDirty() {
               return dirty || document.title.startsWith('*');

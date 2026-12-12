@@ -524,7 +524,7 @@ export class WasmEngineAdapter implements EngineAdapter {
       editorKind: this._kind,
       supportsLayers: this._kind === 'pcb' || this._kind === 'fp',
       supportsOpacity: this._kind === 'pcb' || this._kind === 'fp',
-      supportsNetsTab: this._kind === 'pcb',
+      supportsNetsTab: this._kind === 'pcb' || this._kind === 'sch',
       layers: [],
       objects: [],
       nets: [],
@@ -550,6 +550,10 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async setObjectVisible(objectId: string, visible: boolean): Promise<void> {
     this.requireBridge().setObjectVisible(objectId, visible);
+    if (objectId === 'grid') {
+      this.refreshCaches();
+      this.emit('statusChanged', this.cachedStatus);
+    }
     this.emit('appearanceChanged', { state: await this.getAppearance() });
   }
 
@@ -597,7 +601,11 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   screenToWorldMm(viewportX: number, viewportY: number): { x: number; y: number } | null {
     if (!this.bridge || this.disposed) return null;
-    return this.bridge.screenToWorldMm(viewportX, viewportY);
+    try {
+      return this.bridge.screenToWorldMm(viewportX, viewportY) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   async placeSymbol(
@@ -673,7 +681,17 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async crossProbeToCounterpart(itemIds: string[], netName?: string): Promise<void> {
     const targetKind: EditorKind = this._kind === 'pcb' ? 'sch' : 'pcb';
-    this.emit('crossProbe', { targetKind, itemIds, netName });
+    let mappedIds = itemIds;
+    if (this.bridge?.resolveCrossProbeIds && itemIds.length > 0) {
+      const parsed = parseJson<string[]>(
+        this.bridge.resolveCrossProbeIds(JSON.stringify(itemIds)),
+        itemIds,
+      );
+      if (Array.isArray(parsed)) {
+        mappedIds = parsed;
+      }
+    }
+    this.emit('crossProbe', { targetKind, itemIds: mappedIds, netName });
   }
 
   async runERC(): Promise<ErcDrcMarker[]> {
@@ -696,6 +714,15 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async focusMarker(markerId: string): Promise<void> {
     this.requireBridge().focusMarker(markerId);
+    this.refreshCaches();
+    this.emit('statusChanged', this.cachedStatus);
+    this.emit('outlineChanged', { items: this.cachedOutline });
+    const selectedIds = this.cachedOutline
+      .filter((item) => item.selected)
+      .map((item) => item.id);
+    if (selectedIds.length > 0) {
+      this.emit('selectionChanged', { ids: selectedIds });
+    }
   }
 
   isDirty(): boolean {

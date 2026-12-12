@@ -40,7 +40,7 @@ export const NetsPanel: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activeEngine, engineState.ready, isNetSupported, activeTab?.id]);
+  }, [activeEngine, engineState.ready, isNetSupported, activeTab?.id, engineState.activeInstancePath]);
 
   const currentNet = useMemo(
     () => nets.find((n) => n.name === selectedNetName) ?? nets[0] ?? null,
