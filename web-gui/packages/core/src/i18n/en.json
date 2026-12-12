@@ -96,6 +96,7 @@
     "emptyProject": "No schematics, boards, or libraries",
     "schematics": "Schematics",
     "boards": "Boards",
+    "otherFiles": "Folders & Extra Files",
     "libraries": "Libraries",
     "settings": "Settings",
     "objects": "Objects",

@@ -135,6 +135,19 @@
           let gridStepMm = 0.5;
           let dirty = false;
           let lastLayersJson = null;
+          let lastSelectionSig = '';
+
+          function syncSelectionFromEngine(force = false) {
+            const m = getMod();
+            if (!m || !runtimeBooted) return;
+            const rawSel = m.kicadCollabGetSelection?.() || '[]';
+            if (!force && rawSel === lastSelectionSig) return;
+            lastSelectionSig = rawSel;
+            const ids = safeJson(rawSel, []);
+            push('selectionChanged', { ids });
+            push('outlineChanged', { items: buildOutline() });
+            push('propertiesChanged', { context: buildProperties(ids.length ? 'selection' : 'document') });
+          }
 
           const push = (name, payload) => {
             if (typeof eventHandler === 'function') {
@@ -206,7 +219,17 @@
             };
           }
 
+          function syncGridFromEngine() {
+            const m = getMod();
+            if (!m || typeof m.kicadWebGetGrid !== 'function') return;
+            const g = safeJson(m.kicadWebGetGrid(), null);
+            if (!g) return;
+            if (typeof g.visible === 'boolean') gridVisible = g.visible;
+            if (typeof g.stepMm === 'number' && g.stepMm > 0) gridStepMm = g.stepMm;
+          }
+
           function buildStatus() {
+            syncGridFromEngine();
             return {
               coordinatesMm: lastCoords,
               zoom: lastZoom,
@@ -248,60 +271,19 @@
 
           function buildProperties(preferredTarget) {
             const m = getMod();
-            const selectedIds = m ? safeJson(m.kicadCollabGetSelection?.(), []) : [];
-            if (preferredTarget !== 'document' && selectedIds.length === 1) {
-              const uid = selectedIds[0];
-              if (!isBoard && m && typeof m.kicadSheetSymbols === 'function') {
-                const syms = safeJson(m.kicadSheetSymbols(), []);
-                const sym = syms.find((s) => s.uuid === uid);
-                if (sym) {
-                  return {
-                    target: 'selection',
-                    title: sym.ref || 'Symbol',
-                    subtitle: sym.libId || '',
-                    iconKind: 'symbol',
-                    alternateTargets: [{ target: 'document', label: entryFile }],
-                    groups: [
-                      {
-                        id: 'fields',
-                        label: 'Properties',
-                        fields: [
-                          { id: 'ref', label: 'Reference', kind: 'string', value: sym.ref || '', readonly: true },
-                          { id: 'value', label: 'Value', kind: 'string', value: sym.value || '', readonly: Boolean(sym.ref && sym.ref.startsWith('#')) },
-                          { id: 'footprint', label: 'Footprint', kind: 'footprint', value: sym.footprint || '', readonly: true },
-                          { id: 'angle', label: 'Rotation', kind: 'unit', unit: '°', value: sym.angle ?? 0, readonly: true },
-                        ],
-                      },
-                    ],
-                  };
-                }
-              }
-              if (isBoard && m && typeof m.kicadBoardStatus === 'function') {
-                const status = safeJson(m.kicadBoardStatus(), {});
-                const fps = Array.isArray(status.footprints) ? status.footprints : [];
-                const fp = fps.find((f) => f.uuid === uid || f.ref === uid);
-                if (fp) {
-                  return {
-                    target: 'selection',
-                    title: fp.ref || 'Footprint',
-                    subtitle: fp.footprint || fp.fpid || '',
-                    iconKind: 'footprint',
-                    alternateTargets: [{ target: 'document', label: entryFile }],
-                    groups: [
-                      {
-                        id: 'fields',
-                        label: 'Properties',
-                        fields: [
-                          { id: 'ref', label: 'Reference', kind: 'string', value: fp.ref || '', readonly: true },
-                          { id: 'value', label: 'Value', kind: 'string', value: fp.value || '', readonly: true },
-                          { id: 'layer', label: 'Layer', kind: 'string', value: fp.layer || activeLayerName, readonly: true },
-                        ],
-                      },
-                    ],
-                  };
+            if (preferredTarget !== 'document' && m && typeof m.kicadWebGetProperties === 'function') {
+              const raw = m.kicadWebGetProperties();
+              if (raw) {
+                const ctx = safeJson(raw, null);
+                if (ctx && ctx.title) {
+                  if (Array.isArray(ctx.alternateTargets) && ctx.alternateTargets.length) {
+                    ctx.alternateTargets[0].label = entryFile || ctx.alternateTargets[0].label;
+                  }
+                  return ctx;
                 }
               }
             }
+            const selectedIds = m ? safeJson(m.kicadCollabGetSelection?.(), []) : [];
             return {
               target: 'document',
               title: entryFile || 'Document',
@@ -380,10 +362,23 @@
                 push('statusChanged', buildStatus());
               },
               onSelection() {
-                const ids = safeJson(getMod()?.kicadCollabGetSelection?.(), []);
-                push('selectionChanged', { ids });
+                syncSelectionFromEngine(true);
+              },
+              onPropertiesState(jsonStr) {
+                dirty = true;
+                push('dirtyChanged', { dirty: true });
                 push('outlineChanged', { items: buildOutline() });
-                push('propertiesChanged', { context: buildProperties('selection') });
+                const ctx = safeJson(jsonStr, null);
+                push('propertiesChanged', { context: (ctx && ctx.title) ? ctx : buildProperties('selection') });
+              },
+              onGridState(jsonStr) {
+                const g = safeJson(jsonStr, null);
+                if (g) {
+                  if (typeof g.visible === 'boolean') gridVisible = g.visible;
+                  if (typeof g.stepMm === 'number' && g.stepMm > 0) gridStepMm = g.stepMm;
+                }
+                push('statusChanged', buildStatus());
+                push('appearanceChanged', { state: buildAppearance() });
               },
               onCursor(x, y) {
                 if (typeof x === 'number' && typeof y === 'number') {
@@ -522,6 +517,11 @@
               }
               try { m.kicadSetChrome?.(false); } catch {}
               try { m.kicadSetDarkChrome?.(true); } catch {}
+              // Arm GAL canvas event hooks (onSelection, onCursor, onViewport, onItems)
+              try { m.kicadCollabPresenceStart?.(); } catch {}
+              const scheduleSync = () => setTimeout(() => syncSelectionFromEngine(false), 60);
+              window.addEventListener('mouseup', scheduleSync, true);
+              window.addEventListener('keyup', scheduleSync, true);
               loadingEl.hidden = true;
               push('appearanceChanged', { state: buildAppearance() });
               push('hierarchyChanged', { roots: buildSheets() });
@@ -564,8 +564,14 @@
             },
             setGrid(visible, stepMm) {
               gridVisible = Boolean(visible);
-              if (typeof stepMm === 'number') gridStepMm = stepMm;
-              getMod()?.kicadTestRunAction?.('common.Control.toggleGrid');
+              const nextStep = typeof stepMm === 'number' && stepMm > 0 ? stepMm : -1;
+              if (nextStep > 0) gridStepMm = nextStep;
+              const m = getMod();
+              if (m && typeof m.kicadWebSetGrid === 'function') {
+                m.kicadWebSetGrid(gridVisible, nextStep);
+              } else {
+                m?.kicadTestRunAction?.('common.Control.toggleGrid');
+              }
             },
             getStatusJson() {
               return JSON.stringify(buildStatus());
@@ -589,21 +595,11 @@
             },
             setPropertyJson(fieldId, valueJson) {
               const m = getMod();
-              if (!m || isBoard || fieldId !== 'value') return false;
-              const selected = safeJson(m.kicadCollabGetSelection?.(), []);
-              if (selected.length !== 1) return false;
-              const tree = safeJson(m.kicadSheetsGetTree?.(), { sheets: [], current: '' });
-              const sheet = (tree.sheets || []).find((s) => s.path === tree.current);
-              if (!sheet) return false;
-              const nextVal = safeJson(valueJson, '');
-              const count = m.kicadCollabTestAuditFields?.(JSON.stringify([{
-                sheet: sheet.file,
-                uuid: selected[0],
-                value: String(nextVal),
-              }]));
-              if (count === 1) {
-                dirty = true;
-                return true;
+              if (!m) return false;
+              if (typeof m.kicadWebSetProperty === 'function') {
+                const ok = Boolean(m.kicadWebSetProperty(String(fieldId), String(valueJson)));
+                if (ok) dirty = true;
+                return ok;
               }
               return false;
             },
@@ -633,7 +629,12 @@
             setObjectVisible(objectId, visible) {
               if (objectId === 'grid') {
                 gridVisible = Boolean(visible);
-                getMod()?.kicadTestRunAction?.('common.Control.toggleGrid');
+                const m = getMod();
+                if (m && typeof m.kicadWebSetGrid === 'function') {
+                  m.kicadWebSetGrid(gridVisible, -1);
+                } else {
+                  m?.kicadTestRunAction?.('common.Control.toggleGrid');
+                }
               }
             },
             setObjectOpacity() {},

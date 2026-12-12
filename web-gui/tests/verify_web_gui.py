@@ -273,6 +273,7 @@ def verify_structure_and_json() -> list[str]:
         "tests/engine-adapter.test.ts",
         "tests/providers.test.ts",
         "tests/i18n.test.ts",
+        "tests/layout-drag.test.ts",
         "tests/verify_web_gui.py",
     ]
     for rel in required_files:
@@ -565,6 +566,82 @@ def verify_css_tokens_and_syntax() -> list[str]:
     return [f"CSS design tokens, breakpoints, and {checked_files} TS/TSX/CSS source files verified"]
 
 
+def verify_panel_drag_contracts() -> list[str]:
+    workbench_css = (WEB_GUI / "packages/ui/src/styles/workbench.css").read_text(encoding="utf-8")
+    css_no_comments = re.sub(r"/\*.*?\*/", "", workbench_css, flags=re.S)
+
+    mq_760_match = re.search(r"@media\s*\(\s*max-width\s*:\s*760px\s*\)", css_no_comments)
+    check(mq_760_match is not None, "Missing @media (max-width: 760px) in workbench.css")
+    assert mq_760_match is not None
+
+    dragging_rule = re.search(
+        r"\[data-panel\]\[data-dragging\s*=\s*['\"]true['\"]\]\s*\{([^}]*)\}",
+        css_no_comments,
+        flags=re.S,
+    )
+    check(
+        dragging_rule is not None,
+        "Missing [data-panel][data-dragging='true'] rule in workbench.css",
+    )
+    assert dragging_rule is not None
+    check(
+        dragging_rule.start() > mq_760_match.start(),
+        "[data-panel][data-dragging='true'] must appear AFTER @media (max-width: 760px) in workbench.css",
+    )
+    dragging_body = dragging_rule.group(1)
+    check(
+        "position: fixed" in dragging_body,
+        "[data-panel][data-dragging='true'] must set position: fixed",
+    )
+    check(
+        "--panel-drag-width" in dragging_body and "--panel-drag-height" in dragging_body,
+        "[data-panel][data-dragging='true'] must use --panel-drag-width and --panel-drag-height",
+    )
+
+    drop_zone_blocks = list(
+        re.finditer(r"(?:^|\n)\s*\.dock-drop-zone\s*\{([^}]*)\}", css_no_comments, flags=re.S)
+    )
+    check(bool(drop_zone_blocks), "Missing .dock-drop-zone rule in workbench.css")
+    for m in drop_zone_blocks:
+        block = m.group(1)
+        check(
+            "min(260px, 34%)" not in block and "min(260px" not in block,
+            ".dock-drop-zone in workbench.css must not hardcode min(260px, 34%)",
+        )
+
+    ctx_src = (WEB_GUI / "packages/ui/src/workbench-context.tsx").read_text(encoding="utf-8")
+    ctx_code = strip_js_comments(ctx_src)
+    header_match = re.search(
+        r"export\s+const\s+PanelHeader\b.*?(?=export\s+function\s+useWorkspaceHelpers\b|$)",
+        ctx_code,
+        flags=re.S,
+    )
+    check(header_match is not None, "Missing PanelHeader in workbench-context.tsx")
+    assert header_match is not None
+    panel_header_code = header_match.group(0)
+    check(
+        "onPointerDown" in panel_header_code and "startPanelDrag" in panel_header_code,
+        "PanelHeader must use pointer drag (onPointerDown + startPanelDrag)",
+    )
+    check(
+        not re.search(r"\bdraggable\b", panel_header_code) and "onDragStart" not in panel_header_code,
+        "PanelHeader must not use header-only HTML5 draggable/onDragStart",
+    )
+
+    layout_store_src = strip_js_comments(
+        (WEB_GUI / "packages/core/src/stores/layout-store.ts").read_text(encoding="utf-8")
+    )
+    for fn_name in ("clampPanelWidth", "computeFloatingPanelFrame", "computeDockDropWidth"):
+        check(
+            re.search(rf"\bexport\s+function\s+{fn_name}\b", layout_store_src) is not None,
+            f"layout-store.ts must export {fn_name}",
+        )
+
+    return [
+        "CSS [data-panel][data-dragging='true'] ordering/vars, dynamic .dock-drop-zone, and pointer-driven PanelHeader contracts verified"
+    ]
+
+
 def verify_available_runtime_tools() -> list[str]:
     reports: list[str] = []
     for tool, label in (
@@ -592,6 +669,7 @@ def main() -> int:
         ("License, Docker & Nginx", verify_license_docker_nginx()),
         ("i18n Parity & Usage", verify_i18n()),
         ("CSS Tokens & Source Syntax", verify_css_tokens_and_syntax()),
+        ("Panel Drag Contracts", verify_panel_drag_contracts()),
         ("External Node/Browser Tools", verify_available_runtime_tools()),
     ]
     print("web-gui static & contract verification PASSED:")

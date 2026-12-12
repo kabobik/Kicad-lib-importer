@@ -307,8 +307,25 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
 
               const projectOpen = !isFolded(project.id);
               const isCurrentProject = activeTab?.projectId === project.id;
-              const schDocs = matchingDocs.filter((d) => d.kind === 'sch');
-              const pcbDocs = matchingDocs.filter((d) => d.kind === 'pcb');
+              const rootSet = new Set(project.descriptor.rootDocuments);
+              const hasManifest = /\.kicad_pro$/i.test(project.descriptor.manifestPath);
+              const projectDir = project.descriptor.manifestPath.includes('/')
+                ? project.descriptor.manifestPath.slice(0, project.descriptor.manifestPath.lastIndexOf('/') + 1)
+                : '';
+              const relToProject = (p: string) =>
+                projectDir && p.startsWith(projectDir) ? p.slice(projectDir.length) : p;
+
+              const allSchDocs = matchingDocs.filter((d) => d.kind === 'sch');
+              const allPcbDocs = matchingDocs.filter((d) => d.kind === 'pcb');
+              const schDocs = hasManifest
+                ? allSchDocs.filter((d) => rootSet.has(d.path))
+                : allSchDocs;
+              const pcbDocs = hasManifest
+                ? allPcbDocs.filter((d) => rootSet.has(d.path))
+                : allPcbDocs;
+              const extraDocs = hasManifest
+                ? [...allSchDocs, ...allPcbDocs].filter((d) => !rootSet.has(d.path))
+                : [];
               const libDocs = matchingDocs.filter((d) => d.kind === 'sym' || d.kind === 'fp');
 
               const hasHierarchy =
@@ -320,9 +337,86 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
               const hasAnyContent =
                 schDocs.length > 0 ||
                 pcbDocs.length > 0 ||
+                extraDocs.length > 0 ||
                 libDocs.length > 0 ||
                 matchingTables.length > 0 ||
                 visibleSettings.length > 0;
+
+              type FolderNode = {
+                name: string;
+                fullPath: string;
+                folders: Map<string, FolderNode>;
+                docs: DocumentRef[];
+              };
+              const buildFolderTree = (docs: DocumentRef[]): FolderNode => {
+                const root: FolderNode = { name: '', fullPath: '', folders: new Map(), docs: [] };
+                for (const doc of docs) {
+                  const rel = relToProject(doc.path);
+                  const parts = rel.split('/').filter(Boolean);
+                  let cur = root;
+                  for (let i = 0; i < parts.length - 1; i++) {
+                    const seg = parts[i]!;
+                    let child = cur.folders.get(seg);
+                    if (!child) {
+                      const nextPath = cur.fullPath ? `${cur.fullPath}/${seg}` : seg;
+                      child = { name: seg, fullPath: nextPath, folders: new Map(), docs: [] };
+                      cur.folders.set(seg, child);
+                    }
+                    cur = child;
+                  }
+                  cur.docs.push(doc);
+                }
+                return root;
+              };
+              const renderFolderNode = (node: FolderNode, depth: number): React.ReactNode => {
+                const sortedFolders = [...node.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
+                const sortedDocs = [...node.docs].sort((a, b) => a.name.localeCompare(b.name));
+                return (
+                  <>
+                    {sortedFolders.map((folder) => {
+                      const fKey = `${project.id}:extra-dir:${folder.fullPath}`;
+                      const fOpen = isSearching || !isFolded(fKey);
+                      return (
+                        <React.Fragment key={fKey}>
+                          <button
+                            type="button"
+                            className="tree-group"
+                            style={{ paddingLeft: 10 + depth * 12 }}
+                            aria-expanded={fOpen}
+                            onClick={() => handleToggleFold(fKey)}
+                          >
+                            <Icon name={fOpen ? 'chevronDown' : 'chevronRight'} className="chev" />
+                            <Icon name="folder" />
+                            <span>{folder.name}</span>
+                          </button>
+                          {fOpen && renderFolderNode(folder, depth + 1)}
+                        </React.Fragment>
+                      );
+                    })}
+                    {sortedDocs.map((doc) => {
+                      const isCurrent = activeTab?.id === doc.id && !previewFile;
+                      const isDirty = Boolean(dirtyDocs[doc.id]);
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          className={`file${isCurrent ? ' current' : ''}`}
+                          style={{ paddingLeft: 26 + depth * 12 }}
+                          aria-current={isCurrent ? 'page' : undefined}
+                          title={`${project.descriptor.name} / ${doc.path}`}
+                          onClick={() => void handleOpenDoc(doc)}
+                        >
+                          <FileTypeIcon kind={doc.kind} />
+                          <span className="file-name">{basenameOf(doc.path)}</span>
+                          {isDirty && (
+                            <i className="changed-dot" title={t('explorer.unsavedIndicator')} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </>
+                );
+              };
 
               return (
                 <section
@@ -398,7 +492,7 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
                                           onClick={() => void handleOpenDoc(doc)}
                                         >
                                           <FileTypeIcon kind={doc.kind} />
-                                          <span className="file-name">{doc.path}</span>
+                                          <span className="file-name">{relToProject(doc.path)}</span>
                                           {isDirty && (
                                             <i
                                               className="changed-dot"
@@ -444,7 +538,7 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
                                       onClick={() => void handleOpenDoc(doc)}
                                     >
                                       <FileTypeIcon kind={doc.kind} />
-                                      <span className="file-name">{doc.path}</span>
+                                      <span className="file-name">{relToProject(doc.path)}</span>
                                       {isDirty && (
                                         <i
                                           className="changed-dot"
@@ -454,6 +548,31 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
                                     </button>
                                   );
                                 })}
+                              </div>
+                            )}
+                          </React.Fragment>
+                        );
+                      })()}
+
+                      {extraDocs.length > 0 && (() => {
+                        const groupKey = `${project.id}:otherFiles`;
+                        // Collapsed by default so recovery/archive boards stay separated from production
+                        const open = isSearching ? true : foldedKeys.has(groupKey);
+                        return (
+                          <React.Fragment>
+                            <button
+                              type="button"
+                              className="tree-group"
+                              aria-expanded={open}
+                              onClick={() => toggleFold(groupKey)}
+                            >
+                              <Icon name={open ? 'chevronDown' : 'chevronRight'} className="chev" />
+                              <Icon name="folder" />
+                              <span>{t('explorer.otherFiles')}</span>
+                            </button>
+                            {open && (
+                              <div className="tree-children">
+                                {renderFolderNode(buildFolderTree(extraDocs), 0)}
                               </div>
                             )}
                           </React.Fragment>

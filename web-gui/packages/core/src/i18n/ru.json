@@ -96,6 +96,7 @@
     "emptyProject": "Нет схем, плат или библиотек",
     "schematics": "Схемы",
     "boards": "Платы",
+    "otherFiles": "Папки и прочие файлы",
     "libraries": "Библиотеки",
     "settings": "Настройки",
     "objects": "Объекты",

@@ -4,7 +4,7 @@ import { runBackgroundTask, useTaskStore, useWorkspaceStore } from '@kicad-web-g
 import { FileTypeIcon, Icon } from './Icons';
 import { useI18n, useWorkbench } from '../workbench-context';
 
-const GRID_STEPS = [0.25, 0.5, 1, 2.5];
+const GRID_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 1.27, 2.54];
 
 const ModalFrame: React.FC<{
   title: string;
@@ -570,7 +570,10 @@ export const Dialogs: React.FC = () => {
         </button>
 
         <div className="prop-heading grid-heading">{t('dialogs.gridStepHeading')}</div>
-        {GRID_STEPS.map((step) => (
+        {(GRID_STEPS.some((s) => Math.abs(s - gridStep) < 1e-4)
+          ? GRID_STEPS
+          : [...GRID_STEPS, gridStep].sort((a, b) => a - b)
+        ).map((step) => (
           <button
             key={step}
             type="button"
@@ -584,7 +587,7 @@ export const Dialogs: React.FC = () => {
             }}
           >
             <span>{fmtNum(step, 2)} mm</span>
-            <small>{Math.abs(step - gridStep) < 1e-6 ? '✓' : ''}</small>
+            <small>{Math.abs(step - gridStep) < 1e-4 ? '✓' : ''}</small>
           </button>
         ))}
       </ModalFrame>

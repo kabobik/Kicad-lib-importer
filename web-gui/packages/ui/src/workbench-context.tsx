@@ -4,8 +4,10 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
+import { flushSync } from 'react-dom';
 import type {
   AppearanceState,
   DocumentRef,
@@ -22,12 +24,14 @@ import type {
 } from '@kicad-web-gui/protocol';
 import {
   CommandRegistry,
+  computeFloatingPanelFrame,
   createTranslator,
   defaultCommandRegistry,
   formatNumber as coreFormatNumber,
   useLayoutStore,
   useLocaleStore,
   useWorkspaceStore,
+  type DockSide,
   type Locale,
   type PanelId,
   type Translator,
@@ -357,9 +361,181 @@ export const PanelHeader: React.FC<{
   const movePanel = useLayoutStore((s) => s.movePanel);
   const toggleSide = useLayoutStore((s) => s.toggleSide);
   const side = sideOf[panelId];
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea, [data-no-drag]')) {
+      return;
+    }
+
+    const headerEl = e.currentTarget;
+    const panelEl = headerEl.closest('[data-panel]') as HTMLElement | null;
+    if (!panelEl) return;
+
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = panelEl.getBoundingClientRect();
+    const lay = useLayoutStore.getState();
+    const fallbackWidth = lay.sideOf[panelId] === 'left' ? lay.leftWidth : lay.rightWidth;
+    const panelW = rect.width > 0 ? Math.round(rect.width) : fallbackWidth;
+    const panelH = rect.height > 0 ? Math.round(rect.height) : 480;
+    const rawOffsetX = rect.width > 0 ? startX - rect.left : Math.round(panelW / 2);
+    const rawOffsetY = rect.height > 0 ? startY - rect.top : 20;
+    const offsetX = Math.max(0, Math.min(panelW, rawOffsetX));
+    const offsetY = Math.max(0, Math.min(Math.min(41, panelH), rawOffsetY));
+
+    const hitTestDockZones = (clientX: number, clientY: number): DockSide | null => {
+      if (typeof document === 'undefined') return null;
+      for (const candidate of ['left', 'right'] as const) {
+        const zone = document.querySelector(
+          `[data-dock-drop-zone="${candidate}"]`,
+        ) as HTMLElement | null;
+        if (!zone) continue;
+        const zr = zone.getBoundingClientRect();
+        if (zr.width <= 0 || zr.height <= 0) continue;
+        if (
+          clientX >= zr.left &&
+          clientX <= zr.right &&
+          clientY >= zr.top &&
+          clientY <= zr.bottom
+        ) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+
+    const applyFloatingFrame = (clientX: number, clientY: number) => {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+      const frame = computeFloatingPanelFrame({
+        clientX,
+        clientY,
+        offsetX,
+        offsetY,
+        panelSize: { width: panelW, height: panelH },
+        viewportWidth: vw,
+        viewportHeight: vh,
+      });
+      panelEl.style.setProperty('--panel-drag-left', `${frame.left}px`);
+      panelEl.style.setProperty('--panel-drag-top', `${frame.top}px`);
+      panelEl.style.setProperty('--panel-drag-width', `${frame.width}px`);
+      panelEl.style.setProperty('--panel-drag-height', `${frame.height}px`);
+    };
+
+    let dragActive = false;
+    let cleanedUp = false;
+
+    const cleanup = (shouldEndStore: boolean) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      dragCleanupRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onWindowBlur);
+      }
+      if (dragActive) {
+        panelEl.removeAttribute('data-dragging');
+        panelEl.style.removeProperty('--panel-drag-left');
+        panelEl.style.removeProperty('--panel-drag-top');
+        panelEl.style.removeProperty('--panel-drag-width');
+        panelEl.style.removeProperty('--panel-drag-height');
+        try {
+          headerEl.releasePointerCapture?.(activePointerId);
+        } catch {
+          // ignore if capture was not acquired or already released
+        }
+        if (typeof document !== 'undefined') {
+          document.body.classList.remove('is-dragging-layout');
+        }
+        if (shouldEndStore) {
+          useLayoutStore.getState().endPanelDrag();
+        }
+      }
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      if (!dragActive) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) {
+          return;
+        }
+        dragActive = true;
+        flushSync(() => {
+          useLayoutStore.getState().startPanelDrag(panelId, { width: panelW, height: panelH });
+        });
+        if (typeof document !== 'undefined') {
+          document.body.classList.add('is-dragging-layout');
+        }
+        panelEl.setAttribute('data-dragging', 'true');
+        applyFloatingFrame(ev.clientX, ev.clientY);
+        try {
+          headerEl.setPointerCapture?.(activePointerId);
+        } catch {
+          // ignore unsupported/synthetic pointer capture errors
+        }
+      } else {
+        applyFloatingFrame(ev.clientX, ev.clientY);
+      }
+      const hit = hitTestDockZones(ev.clientX, ev.clientY);
+      useLayoutStore.getState().setDropHoverSide(hit);
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      const wasActive = dragActive;
+      const targetSide = wasActive ? hitTestDockZones(ev.clientX, ev.clientY) : null;
+      cleanup(true);
+      if (wasActive && targetSide) {
+        useLayoutStore.getState().dockPanel(panelId, targetSide);
+      }
+    };
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanup(true);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!dragActive) return;
+      if (ev.key === 'Escape' || ev.code === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cleanup(true);
+      }
+    };
+
+    const onWindowBlur = () => {
+      cleanup(true);
+    };
+
+    dragCleanupRef.current = () => cleanup(true);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('blur', onWindowBlur);
+    }
+  };
 
   return (
-    <header className="panel-head">
+    <header className="panel-head" onPointerDown={handlePointerDown}>
       <span className="panel-head-title">
         {icon && <Icon name={icon} />}
         <span id={titleId}>{title}</span>

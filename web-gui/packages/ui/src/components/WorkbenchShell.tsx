@@ -8,6 +8,9 @@ import type {
 } from '@kicad-web-gui/protocol';
 import {
   CommandRegistry,
+  MAX_PANEL_WIDTH,
+  MIN_PANEL_WIDTH,
+  computeDockDropWidth,
   defaultCommandRegistry,
   findProjectChoices,
   useLayoutStore,
@@ -51,11 +54,20 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
   const leftOpen = useLayoutStore((s) => s.leftOpen);
   const rightOpen = useLayoutStore((s) => s.rightOpen);
+  const leftWidth = useLayoutStore((s) => s.leftWidth);
+  const rightWidth = useLayoutStore((s) => s.rightWidth);
   const sideOf = useLayoutStore((s) => s.sideOf);
   const activeLeftPanel = useLayoutStore((s) => s.activeLeftPanel);
   const activeRightPanel = useLayoutStore((s) => s.activeRightPanel);
+  const draggingPanel = useLayoutStore((s) => s.draggingPanel);
+  const dropHoverSide = useLayoutStore((s) => s.dropHoverSide);
   const toggleSide = useLayoutStore((s) => s.toggleSide);
   const openPanel = useLayoutStore((s) => s.openPanel);
+  const setSideWidth = useLayoutStore((s) => s.setSideWidth);
+  const workAreaRef = useRef<HTMLElement | null>(null);
+  const [workAreaWidth, setWorkAreaWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
 
   const openProject = useWorkspaceStore((s) => s.openProject);
   const openDocument = useWorkspaceStore((s) => s.openDocument);
@@ -103,6 +115,34 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       document.title = t('app.workspaceTitle', { appName });
     }
   }, [activeTab, activeProject, hostConfig.appName, t]);
+
+  // Track .work-area width for drop-zone sizing and splitter bounds
+  useEffect(() => {
+    const el = workAreaRef.current;
+    const measure = () => {
+      const w = el?.getBoundingClientRect().width;
+      if (typeof w === 'number' && w > 0) {
+        setWorkAreaWidth(Math.round(w));
+      } else if (typeof window !== 'undefined') {
+        setWorkAreaWidth(window.innerWidth);
+      }
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => measure());
+      ro.observe(el);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', measure);
+    }
+    return () => {
+      ro?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', measure);
+      }
+    };
+  }, []);
 
   // Responsive collapse/restore at 760px
   const savedDesktopPanelsRef = useRef<[boolean, boolean] | null>(null);
@@ -852,8 +892,96 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const isLeftVisible = Boolean(leftOpen && leftActive);
   const isRightVisible = Boolean(rightOpen && rightActive);
 
+  const startResize = useCallback(
+    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const startX = e.clientX;
+      const lay = useLayoutStore.getState();
+      const startW = side === 'left' ? lay.leftWidth : lay.rightWidth;
+      const measuredAreaW = workAreaRef.current?.getBoundingClientRect().width;
+      const areaW =
+        typeof measuredAreaW === 'number' && measuredAreaW > 0 ? measuredAreaW : workAreaWidth;
+      const curRailW = areaW <= 760 ? 40 : areaW <= 900 ? 42 : 48;
+      const otherLeftActive =
+        lay.sideOf[lay.activeLeftPanel ?? 'files'] === 'left' ? lay.activeLeftPanel : null;
+      const otherRightActive =
+        lay.sideOf[lay.activeRightPanel ?? 'properties'] === 'right'
+          ? lay.activeRightPanel
+          : null;
+      const otherVisibleWidth =
+        side === 'left'
+          ? lay.rightOpen && otherRightActive
+            ? lay.rightWidth
+            : 0
+          : lay.leftOpen && otherLeftActive
+            ? lay.leftWidth
+            : 0;
+      const maxAllowed =
+        areaW > 0
+          ? Math.max(
+              MIN_PANEL_WIDTH,
+              Math.min(MAX_PANEL_WIDTH, Math.floor(areaW - otherVisibleWidth - curRailW - 220)),
+            )
+          : MAX_PANEL_WIDTH;
+
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic pointer events in test environments
+      }
+      document.body.classList.add('is-dragging-layout');
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const rawNext = side === 'left' ? startW + dx : startW - dx;
+        const next = Math.max(MIN_PANEL_WIDTH, Math.min(maxAllowed, Math.round(rawNext)));
+        setSideWidth(side, next);
+      };
+      const onUp = () => {
+        document.body.classList.remove('is-dragging-layout');
+        try {
+          target.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        target.removeEventListener('pointermove', onMove);
+        target.removeEventListener('pointerup', onUp);
+        target.removeEventListener('pointercancel', onUp);
+      };
+      target.addEventListener('pointermove', onMove);
+      target.addEventListener('pointerup', onUp);
+      target.addEventListener('pointercancel', onUp);
+    },
+    [setSideWidth, workAreaWidth],
+  );
+
   void tabs;
   void projects;
+
+  const compactLayout = workAreaWidth <= 760;
+  const railWidth = workAreaWidth <= 760 ? 40 : workAreaWidth <= 900 ? 42 : 48;
+  const leftDropWidth = computeDockDropWidth({
+    side: 'left',
+    leftWidth,
+    rightWidth,
+    workAreaWidth,
+    railWidth,
+    compact: compactLayout,
+  });
+  const rightDropWidth = computeDockDropWidth({
+    side: 'right',
+    leftWidth,
+    rightWidth,
+    workAreaWidth,
+    railWidth,
+    compact: compactLayout,
+  });
+
+  const workAreaStyle = {
+    '--left': isLeftVisible ? `${leftWidth}px` : '0px',
+    '--right': isRightVisible ? `${rightWidth}px` : '0px',
+  } as React.CSSProperties;
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
@@ -863,10 +991,21 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       >
         <MenuBar />
 
-        <main className="work-area">
+        <main ref={workAreaRef} className="work-area" style={workAreaStyle}>
           <ActivityRail />
 
           {renderPanel(leftActive, isLeftVisible)}
+
+          {isLeftVisible && (
+            <div
+              className="panel-splitter panel-splitter-left"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize left panel"
+              onPointerDown={(e) => startResize('left', e)}
+              onDoubleClick={() => setSideWidth('left', 272)}
+            />
+          )}
 
           <section className="editor" aria-label={t('stage.editorArea')}>
             <TabBar />
@@ -876,7 +1015,33 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             />
           </section>
 
+          {isRightVisible && (
+            <div
+              className="panel-splitter panel-splitter-right"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize right panel"
+              onPointerDown={(e) => startResize('right', e)}
+              onDoubleClick={() => setSideWidth('right', 292)}
+            />
+          )}
+
           {renderPanel(rightActive, isRightVisible)}
+
+          {draggingPanel && (
+            <>
+              <div
+                className={`dock-drop-zone dock-drop-left${dropHoverSide === 'left' ? ' active' : ''}`}
+                data-dock-drop-zone="left"
+                style={{ width: `${leftDropWidth}px` }}
+              />
+              <div
+                className={`dock-drop-zone dock-drop-right${dropHoverSide === 'right' ? ' active' : ''}`}
+                data-dock-drop-zone="right"
+                style={{ width: `${rightDropWidth}px` }}
+              />
+            </>
+          )}
         </main>
 
         <StatusBar />
