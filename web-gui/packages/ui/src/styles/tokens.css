@@ -1,0 +1,51 @@
+:root {
+  color-scheme: dark;
+
+  /* Surface palette */
+  --bar: #1b2027;
+  --panel: #191e25;
+  --rail: #14191f;
+  --raised: #252c34;
+  --canvas: #10161b;
+  --tab-row: #151a20;
+  --tab-active: #222930;
+  --crumb: #1a2026;
+  --status-bg: #1c2928;
+
+  /* Borders & dividers */
+  --line: #30373e;
+  --soft-line: #2a3038;
+  --status-line: #354541;
+
+  /* Text & accents */
+  --text: #e2e7eb;
+  --muted: #a1adb8;
+  --dim: #84919d;
+  --accent: #81e1bf;
+  --accent-bg: #233b36;
+  --selected-row: #244139;
+  --selected-text: #b3f1d8;
+  --danger: #f08a84;
+  --warning: #e7b879;
+
+  /* File type colors */
+  --type-board: #82dab0;
+  --type-sch: #76b2e5;
+  --type-sym: #baa2eb;
+  --type-fp: #e7b879;
+
+  /* Typography & layout grid dimensions */
+  --mono: "IBM Plex Mono", "Cascadia Mono", "DejaVu Sans Mono", monospace;
+  --ui-font: Inter, "Segoe UI", system-ui, sans-serif;
+  --top-bar-h: 47px;
+  --status-bar-h: 27px;
+  --rail-w: 48px;
+  --panel-head-h: 41px;
+  --tab-row-h: 41px;
+  --crumb-row-h: 36px;
+  --lib-row-h: 23px;
+
+  font: 14px/1.4 var(--ui-font);
+  background: var(--canvas);
+  color: var(--text);
+}

@@ -1,0 +1,40 @@
+KiCad Web GUI
+=============
+Copyright (C) 2026 KiCad Web GUI Contributors
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+See LICENSE for the full GNU General Public License version 3 text.
+
+
+Third-Party Notices and Attributions
+------------------------------------
+
+1. React and React DOM
+   License: MIT
+   https://github.com/facebook/react
+
+2. Zustand
+   License: MIT
+   https://github.com/pmndrs/zustand
+
+3. fflate
+   Copyright (c) Arjun Barrett
+   License: MIT
+   https://github.com/101arrowz/fflate
+
+4. KiCad Demo Project Data (complex_hierarchy)
+   Derived from the KiCad project's complex_hierarchy example and project-local
+   libraries:
+   https://gitlab.com/kicad/code/kicad/-/tree/10.0.8/demos/complex_hierarchy
+   License: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)
+   https://creativecommons.org/licenses/by-sa/4.0/
+
+5. Tooling & Build Dependencies (development / build-time only)
+   - Vite (MIT): https://github.com/vitejs/vite
+   - TypeScript (Apache-2.0): https://github.com/microsoft/TypeScript
+   - Vitest (MIT): https://github.com/vitest-dev/vitest
+   - jsdom (MIT): https://github.com/jsdom/jsdom

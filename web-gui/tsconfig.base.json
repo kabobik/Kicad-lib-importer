@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noFallthroughCasesInSwitch": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@kicad-web-gui/protocol": ["./packages/protocol/src/index.ts"],
+      "@kicad-web-gui/core": ["./packages/core/src/index.ts"],
+      "@kicad-web-gui/engine-wasm": ["./packages/engine-wasm/src/index.ts"],
+      "@kicad-web-gui/providers": ["./packages/providers/src/index.ts"],
+      "@kicad-web-gui/providers/host-eda-core": ["./packages/providers/src/host-eda-core/index.ts"],
+      "@kicad-web-gui/ui": ["./packages/ui/src/index.ts"]
+    }
+  }
+}

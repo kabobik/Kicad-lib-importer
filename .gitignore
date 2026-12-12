@@ -38,3 +38,5 @@ cache/sources/
 cache/*-original/
 
 /cache/web-editor-runtime/
+/cache/wasm-build/
+/web-gui/apps/web/public/engine/

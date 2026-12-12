@@ -1,0 +1,23 @@
+{
+  "name": "@kicad-web-gui/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@kicad-web-gui/core": "*",
+    "@kicad-web-gui/engine-wasm": "*",
+    "@kicad-web-gui/protocol": "*",
+    "@kicad-web-gui/providers": "*",
+    "@kicad-web-gui/ui": "*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^5.0.2"
+  }
+}

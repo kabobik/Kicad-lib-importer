@@ -1,0 +1,22 @@
+{
+  "name": "@kicad-web-gui/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles": "./src/styles/workbench.css"
+  },
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@kicad-web-gui/core": "*",
+    "@kicad-web-gui/protocol": "*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^5.0.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

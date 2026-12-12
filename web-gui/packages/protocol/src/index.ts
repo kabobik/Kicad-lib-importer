@@ -1,0 +1,465 @@
+// ============================================================================
+// 4.1 Core Document & Project Types
+// ============================================================================
+
+export type EditorKind = 'sch' | 'pcb' | 'sym' | 'fp';
+export type ExplorerGroup = 'schematics' | 'boards' | 'libraries' | 'settings';
+
+export interface DocumentRef {
+  id: string;
+  projectId: string;
+  path: string;                 // Project-relative POSIX path, e.g. "sheets/power.kicad_sch"
+  name: string;                 // Basename, e.g. "power.kicad_sch"
+  kind: EditorKind;
+  parentSheetPath?: string;     // For hierarchical sheet instances
+  instancePath?: string;        // Unique hierarchical instance path, e.g. "/root/ampli_v/"
+  sheetName?: string;           // Human label of sheet instance, e.g. "ampli_ht_vertical"
+}
+
+export interface ProjectLibraryEntry {
+  name: string;
+  uri: string;
+  localPath: string | null;
+  members: string[];
+  entries?: ProjectLibraryEntry[];
+  disabled?: boolean;
+  status?: 'external' | 'missing' | 'cycle' | 'error' | '';
+}
+
+export interface ProjectLibraryTable {
+  path: string;
+  kind: 'sym' | 'fp' | 'design-block';
+  entries: ProjectLibraryEntry[];
+  error?: string;
+}
+
+export interface ProjectDescriptor {
+  id: string;
+  name: string;
+  manifestPath: string;         // Path to .kicad_pro or standalone file
+  rootDocuments: string[];      // Top-level schematics + board
+  firstDocument: string | null;
+  settingsFiles: string[];      // .kicad_pro, .kicad_dru, .kicad_wks, workbook
+  libraryTables: ProjectLibraryTable[];
+}
+
+// ============================================================================
+// 4.2 Contextual Properties (PropertyContext, PropertyField)
+// ============================================================================
+
+export type PropertyTargetKind = 'document' | 'selection' | 'tool';
+
+export type PropertyFieldKind =
+  | 'string'
+  | 'number'
+  | 'unit'
+  | 'boolean'
+  | 'enum'
+  | 'color'
+  | 'footprint'
+  | 'action';
+
+export interface PropertyField {
+  id: string;
+  label: string;
+  kind: PropertyFieldKind;
+  value: unknown;
+  mixed?: boolean;              // True on multi-selection when values differ -> renders "Mixed values"
+  readonly?: boolean;
+  unit?: string;                // e.g. "mm", "°", "mil"
+  step?: number;
+  min?: number;
+  max?: number;
+  choices?: Array<{ value: string; label: string }>;
+  actionId?: string;            // For kind === 'action'
+}
+
+export interface PropertyGroup {
+  id: string;
+  label: string;
+  fields: PropertyField[];
+}
+
+export interface PropertyContext {
+  target: PropertyTargetKind;
+  title: string;                // e.g. "Resistor R1", "Resistors · 2", "Route Track"
+  subtitle?: string;            // e.g. "Atlas_Passives:R_10K_0603"
+  iconKind?: string;
+  alternateTargets: Array<{ target: PropertyTargetKind; label: string }>;
+  groups: PropertyGroup[];
+}
+
+// ============================================================================
+// 4.3 Appearance (AppearanceState — 4 Editor Modes)
+// ============================================================================
+
+export type InactiveLayerMode = 'normal' | 'dim' | 'hide';
+
+export interface LayerAppearance {
+  id: string;                   // e.g. "F.Cu", "B.Cu", "F.SilkS", "F.CrtYd", "Edge.Cuts"
+  name: string;
+  color: string;
+  visible: boolean;
+  active?: boolean;
+}
+
+export interface ObjectAppearance {
+  id: string;                   // e.g. "tracks", "pads", "vias", "zones", "references", "values", "text", "grid", "hiddenPins", "hiddenFields", "directives", "pinTypes"
+  label: string;
+  visible: boolean;
+  opacity?: number;             // 0..100 when editor supports opacity (e.g., footprint pads)
+  group?: string;               // e.g. "ercMarkers"
+}
+
+export interface NetAppearance {
+  name: string;
+  color: string;
+  ratsnestVisible: boolean;
+}
+
+export interface AppearanceState {
+  editorKind: EditorKind;
+  supportsLayers: boolean;
+  supportsOpacity: boolean;
+  supportsNetsTab: boolean;
+  layers: LayerAppearance[];
+  activeLayerId?: string;
+  inactiveLayerMode?: InactiveLayerMode;
+  objects: ObjectAppearance[];
+  nets: NetAppearance[];
+}
+
+// ============================================================================
+// 4.4 Hierarchy, Nets, Tools, ERC/DRC
+// ============================================================================
+
+export interface SheetTreeNode {
+  instancePath: string;         // Globally unique within schematic (fixes "/" collision)
+  parentInstancePath: string | null;
+  sheetUuid: string;
+  name: string;                 // Instance name
+  file: string;                 // Project-relative .kicad_sch path
+  page: string;
+  depth: number;
+  children: SheetTreeNode[];
+}
+
+export interface NetPinRef {
+  sheetPath: string;
+  sheetName: string;
+  itemId: string;
+  ref: string;
+  pinNumber: string;
+  signal?: string;
+}
+
+export interface NetItem {
+  name: string;
+  netClass: string;
+  trackLengthMm: number;
+  viaCount: number;
+  padCount: number;
+  pins: NetPinRef[];
+}
+
+export type ToolId = 'select' | 'pan' | 'line' | 'via' | 'place' | 'measure';
+
+export interface ToolDef {
+  id: ToolId;
+  label: string;
+  shortcut?: string;
+  icon: string;
+  group: 'nav' | 'edit' | 'inspect';
+  params?: PropertyField[];
+}
+
+export interface ErcDrcMarker {
+  id: string;
+  kind: 'erc' | 'drc';
+  severity: 'error' | 'warning' | 'exclusion';
+  code: string;
+  message: string;
+  documentPath: string;
+  instancePath?: string;
+  itemIds: string[];
+  xMm: number;
+  yMm: number;
+}
+
+// ============================================================================
+// 4.5 EngineAdapter Contract (Push-based, Non-blocking)
+// ============================================================================
+
+export interface EngineStatus {
+  coordinatesMm: { x: number; y: number } | null;
+  zoom: number;
+  gridVisible: boolean;
+  gridStepMm: number;
+  hint: string;
+  activeTool: ToolId;
+  activeLayerId?: string;
+}
+
+export interface EngineOutlineItem {
+  id: string;
+  ref: string;
+  value: string;
+  kind: string;
+  selected: boolean;
+}
+
+export interface EngineViewportMount {
+  container: HTMLElement;
+}
+
+export interface EngineEventMap {
+  ready: { documentPath: string };
+  busy: { busy: boolean; label?: string };
+  fatalError: { message: string };
+  sheetChanged: { instancePath: string; file: string };
+  hierarchyChanged: { roots: SheetTreeNode[] };
+  selectionChanged: { ids: string[] };
+  propertiesChanged: { context: PropertyContext };
+  appearanceChanged: { state: AppearanceState };
+  toolChanged: { tool: ToolId; hint: string };
+  statusChanged: EngineStatus;
+  dirtyChanged: { dirty: boolean };
+  historyChanged: { canUndo: boolean; canRedo: boolean };
+  crossProbe: { targetKind: EditorKind; documentPath?: string; itemIds: string[]; netName?: string };
+  outlineChanged: { items: EngineOutlineItem[] };
+  markersChanged: { markers: ErcDrcMarker[] };
+}
+
+export interface EngineAdapter {
+  readonly id: string;
+  readonly kind: EditorKind;
+  readonly ready: boolean;
+
+  // Lifecycle & mounting
+  boot(
+    files: ReadonlyMap<string, Uint8Array>,
+    entryPath: string,
+    kind: EditorKind,
+    projectManifestPath?: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  mountViewport(mount: EngineViewportMount): () => void;
+  resize(width: number, height: number): void;
+  dispose(): void;
+
+  // Events (push-based; returns unsubscribe)
+  on<K extends keyof EngineEventMap>(
+    event: K,
+    listener: (payload: EngineEventMap[K]) => void,
+  ): () => void;
+
+  // Hierarchy
+  getSheetTree(): Promise<SheetTreeNode[]>;
+  enterSheet(instancePath: string): Promise<void>;
+
+  // Selection & Contextual Properties
+  select(ids: string[]): Promise<void>;
+  getOutline(): EngineOutlineItem[];
+  getProperties(preferredTarget?: PropertyTargetKind): Promise<PropertyContext>;
+  setProperty(fieldId: string, value: unknown, target?: PropertyTargetKind): Promise<void>;
+  getToolParams(): Promise<PropertyField[]>;
+  setToolParam(fieldId: string, value: unknown): Promise<void>;
+
+  // Appearance
+  getAppearance(): Promise<AppearanceState>;
+  setLayerVisible(layerId: string, visible: boolean): Promise<void>;
+  setActiveLayer(layerId: string): Promise<void>;
+  setInactiveLayerMode(mode: InactiveLayerMode): Promise<void>;
+  setObjectVisible(objectId: string, visible: boolean): Promise<void>;
+  setObjectOpacity(objectId: string, opacity: number): Promise<void>;
+  setNetAppearance(
+    netName: string,
+    patch: Partial<Pick<NetAppearance, 'color' | 'ratsnestVisible'>>,
+  ): Promise<void>;
+
+  // Tools, Navigation & Placement
+  getAvailableTools(): ToolDef[];
+  setTool(toolId: ToolId): Promise<void>;
+  cancelTool(): Promise<void>;
+  runAction(actionId: string): Promise<void>;
+  screenToWorldMm?(viewportX: number, viewportY: number): { x: number; y: number } | null;
+  placeSymbol(payload: KiCadLibraryPayload, positionMm?: { x: number; y: number }): Promise<void>;
+  placeFootprint(payload: KiCadLibraryPayload, positionMm?: { x: number; y: number }): Promise<void>;
+  zoomBy(factor: number): void;
+  zoomFit(): void;
+  setGrid(visible: boolean, stepMm?: number): void;
+  getStatus(): EngineStatus;
+  setChrome?(visible: boolean): Promise<void>;
+  exportNetlist?(): Promise<string>;
+
+  // Nets, ERC/DRC & Cross-Probing
+  getNets(): Promise<NetItem[]>;
+  highlightNet(netName: string | null): Promise<void>;
+  crossProbeToCounterpart(itemIds: string[], netName?: string): Promise<void>;
+  runERC(): Promise<ErcDrcMarker[]>;
+  runDRC(): Promise<ErcDrcMarker[]>;
+  getMarkers(): ErcDrcMarker[];
+  focusMarker(markerId: string): Promise<void>;
+
+  // Files, VFS Sync & History
+  isDirty(): boolean;
+  canUndo(): boolean;
+  canRedo(): boolean;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  save(): Promise<FileDelta[]>;
+  syncFile(path: string, bytes: Uint8Array | null): Promise<void>;
+}
+
+// ============================================================================
+// 4.6 ProjectVFS, WorkspaceProvider, LibraryProvider, HostConfig, CommandRegistry
+// ============================================================================
+
+export interface FileDelta {
+  path: string;
+  bytes: Uint8Array | null;     // null = deleted
+}
+
+export interface ProjectVFS {
+  readonly projectId: string;
+  getFile(path: string): Uint8Array | undefined;
+  listFiles(): string[];
+  snapshot(): Map<string, Uint8Array>;
+  applyChanges(sourceId: string, deltas: FileDelta[]): void;
+  isDirty(path?: string): boolean;
+  markSaved(paths?: string[]): void;
+  subscribe(listener: (changedPaths: string[]) => void): () => void;
+}
+
+export interface ProjectRef {
+  providerId: string;
+  id: string;
+  name: string;
+  manifestPath?: string;
+}
+
+export interface ProjectSummary extends ProjectRef {
+  hint?: string;
+}
+
+export interface ProjectSnapshot {
+  ref: ProjectRef;
+  files: Map<string, Uint8Array>;
+  lazyFiles?: string[];         // Heavy 3D models deferred from initial download
+  readOnly?: boolean;
+}
+
+export type WorkspaceInputKind = 'catalog' | 'directory-picker' | 'files' | 'instant';
+
+export interface WorkspaceProvider {
+  readonly id: string;
+  readonly labelKey: string;    // i18n key
+  readonly inputKind?: WorkspaceInputKind;
+  readonly capabilities: {
+    canBrowse: boolean;
+    canSaveInPlace: boolean;
+    canCreateProject: boolean;
+    isHostIntegration?: boolean;
+  };
+  listProjects?(signal?: AbortSignal): Promise<ProjectSummary[]>;
+  openProject(ref: ProjectRef, signal?: AbortSignal): Promise<ProjectSnapshot>;
+  openFromPicker?(signal?: AbortSignal): Promise<ProjectSnapshot>;
+  openFromFiles?(files: File | FileList, signal?: AbortSignal): Promise<ProjectSnapshot>;
+  saveProject?(
+    ref: ProjectRef,
+    changes: FileDelta[],
+    allFiles: ReadonlyMap<string, Uint8Array>,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  readLazyFile?(ref: ProjectRef, path: string, signal?: AbortSignal): Promise<Uint8Array>;
+}
+
+export interface ProjectArchiveExporter {
+  exportZip(files: ReadonlyMap<string, Uint8Array>): Uint8Array;
+}
+
+export type EngineFactory = (kind: EditorKind) => EngineAdapter;
+
+export interface WorkspaceServices {
+  engineFactory: EngineFactory;
+  archiveExporter?: ProjectArchiveExporter;
+  workspaceProviders: WorkspaceProvider[];
+  libraryProviders: LibraryProvider[];
+}
+
+export interface LibraryFieldDef {
+  id: string;
+  label: string;
+  groupable?: boolean;
+  defaultVisible?: boolean;
+}
+
+export interface LibraryRecord {
+  id: string;                   // e.g. "LibSql:MBRD835LG"
+  providerId: string;
+  name: string;
+  refPrefix: string;
+  symbolLibId?: string;
+  footprintLibId?: string;
+  fields: Record<string, string>;
+}
+
+export interface KiCadLibraryPayload {
+  recordId: string;
+  name: string;
+  refPrefix: string;
+  symbolLibId?: string;
+  footprintLibId?: string;
+  fields: Record<string, string>;
+  symbolData?: string;
+  footprintData?: string;
+}
+
+export interface LibraryProvider {
+  readonly id: string;
+  readonly label: string;
+  readonly scope: 'global' | 'project' | 'remote';
+  listFields(): Promise<LibraryFieldDef[]>;
+  query(
+    params: { search?: string; filters?: Record<string, string>; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<LibraryRecord[]>;
+  getPreview?(
+    recordId: string,
+    signal?: AbortSignal,
+  ): Promise<{ symbolSvg?: string; footprintSvg?: string }>;
+  resolvePayload(recordId: string, signal?: AbortSignal): Promise<KiCadLibraryPayload>;
+}
+
+export interface HostConfig {
+  appName?: string;             // Optional branding override; default standalone = "KiCad"
+  engine?: {
+    mode?: 'auto' | 'wasm' | 'mock';
+    wasmUrl?: string;           // Same-origin relative path, e.g. "engine/kicad_engine.js"
+  };
+  edaCore?: {
+    catalog: string;            // Same-origin relative path e.g. "/kicad/api/workspaces"
+    files: string;              // Same-origin relative path template with "/0/"
+    raw: string;                // Same-origin relative path template with "/0/"
+    viewer?: string;
+    libraryQuery?: string;
+  };
+}
+
+export interface CommandDef {
+  id: string;
+  labelKey: string;
+  shortcut?: string;
+  category?: string;
+  isEnabled?: () => boolean;
+  isChecked?: () => boolean;
+  run: () => void | Promise<void>;
+}
+
+export interface BackgroundTask {
+  id: string;
+  label: string;
+  progress?: number;            // 0..1 indeterminate if undefined
+  cancellable: boolean;
+  cancel: () => void;
+}
