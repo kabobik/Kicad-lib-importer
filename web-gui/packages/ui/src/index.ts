@@ -7,10 +7,16 @@ export { ExplorerPanel, type ExplorerPanelProps } from './components/ExplorerPan
 export { PropertiesPanel } from './components/PropertiesPanel';
 export {
   Dialogs,
+  ModalFrame,
   PreferencesDialog,
   type PreferencesDialogProps,
   type PreferencesTabId,
 } from './components/Dialogs';
+export {
+  LibraryManagerDialog,
+  type LibraryFormatFilter,
+  type LibraryManagerDialogProps,
+} from './components/LibraryManagerDialog';
 export { LibraryPanel, type LibraryPanelProps } from './components/LibraryPanel';
 export { AppearancePanel } from './components/AppearancePanel';
 export { NetsPanel } from './components/NetsPanel';

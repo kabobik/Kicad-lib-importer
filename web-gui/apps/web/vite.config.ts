@@ -52,6 +52,9 @@ export default defineConfig({
           if (id.includes('/node_modules/fflate')) {
             return 'archive';
           }
+          if (id.includes('/node_modules/sql.js')) {
+            return 'sqlite';
+          }
           return undefined;
         },
       },

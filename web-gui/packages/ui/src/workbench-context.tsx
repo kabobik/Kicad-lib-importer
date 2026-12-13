@@ -43,7 +43,6 @@ export type PreferencesDialogTab =
   | 'editor'
   | 'grid'
   | 'routing'
-  | 'libraries'
   | 'profile'
   | 'colors'
   | 'storage';
@@ -55,6 +54,7 @@ export type DialogState =
   | { kind: 'command-palette' }
   | { kind: 'grid-options' }
   | { kind: 'preferences'; initialTab?: PreferencesDialogTab }
+  | { kind: 'library-manager'; initialScope?: 'global' | 'project' }
   | { kind: 'shortcuts' }
   | {
       kind: 'project-choice';

@@ -1,35 +1,60 @@
+import { unzipSync } from 'fflate';
 import type {
   BaseLibraryResolver,
   KiCadLibraryPayload,
   LibraryFieldDef,
+  LibraryHttpSourceInput,
+  LibraryImportSummary,
   LibraryManagerService,
   LibraryProvider,
   LibraryRecord,
   LibrarySourceConfig,
+  LibrarySourceFormat,
   LibrarySourceKind,
   LibrarySourceScope,
   LibrarySourceStatus,
 } from '@kicad-web-gui/protocol';
 import {
+  MAX_WORKSPACE_BYTES,
+  createBudget,
+  extractLibSymbolsFromKiCadSch,
+  parseKiCadLegacyLib,
   parseKiCadLibTable,
   parseKiCadMod,
   parseKiCadSymLibrary,
   renderFootprintSvgPreview,
   renderSymbolSvgPreview,
   resolveProjectUri,
+  type KiCadLibTableEntry,
+  type ParsedKiCadSymbol,
 } from '@kicad-web-gui/core';
 import { StandardLibraryProvider } from './libraries.js';
+import {
+  autoDiscoverSqliteDatabase,
+  parseKicadDblConfig,
+  queryKicadDblDatabase,
+  type ParsedKicadDblConfig,
+} from './sqlite-dbl-engine.js';
+import {
+  fetchHttpLibraryCatalog,
+  parseKicadHttplibConfig,
+  validateHttpLibraryUrl,
+} from './http-library-client.js';
 
 export const LIBRARY_CACHE_DB_NAME = 'kicad-web-gui-libraries';
-export const LIBRARY_CACHE_DB_VERSION = 1;
+export const LIBRARY_CACHE_DB_VERSION = 2;
 export const LIBRARY_SOURCES_STORE = 'sources';
 export const LIBRARY_ENTRIES_STORE = 'entries';
 export const LIBRARY_SEXPRS_STORE = 'sexprs';
 export const LIBRARY_HANDLES_STORE = 'handles';
+export const LIBRARY_BLOBS_STORE = 'blobs';
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const utf8Decoder = new TextDecoder();
 const utf8Encoder = new TextEncoder();
+
+const SUPPORTED_FORMATS_LIST =
+  '.kicad_sym, .lib, .kicad_mod, .zip, .kicad_dbl, .sqlite, .db, .sqlite3, .kicad_httplib, sym-lib-table, fp-lib-table';
 
 export interface FsLibFileLike {
   readonly name: string;
@@ -66,17 +91,19 @@ export interface FsLibDirectoryHandleLike {
 
 export type StoredLibraryHandle = FsLibDirectoryHandleLike | FsLibFileHandleLike;
 
+export interface StoredHandleWrapper {
+  handle: StoredLibraryHandle;
+  relPath?: string;
+}
+
+export type StoredHandleRecord = StoredLibraryHandle | StoredHandleWrapper;
+
 type DirectoryPickerFn = (options?: {
   mode?: 'read' | 'readwrite';
 }) => Promise<FsLibDirectoryHandleLike>;
 
 type OpenFilePickerFn = (options?: {
   multiple?: boolean;
-  excludeAcceptAllOption?: boolean;
-  types?: Array<{
-    description?: string;
-    accept?: Record<string, string[]>;
-  }>;
 }) => Promise<FsLibFileHandleLike[]>;
 
 export interface IndexedLibraryEntry {
@@ -100,6 +127,12 @@ interface StoredSexprRecord {
   key: string;
   sourceId: string;
   sexpr: string;
+}
+
+interface StoredHttpAuthBlob {
+  url: string;
+  token?: string;
+  authScheme?: 'Token' | 'Bearer';
 }
 
 export interface BaseLibraryRegistryOptions {
@@ -149,6 +182,18 @@ function cloneEntry(entry: IndexedLibraryEntry): IndexedLibraryEntry {
   };
 }
 
+function cloneImportSummary(summary: LibraryImportSummary): LibraryImportSummary {
+  return {
+    addedSources: summary.addedSources.map(cloneSourceConfig),
+    totalSources: summary.totalSources,
+    totalItems: summary.totalItems,
+    countsByKind: { ...summary.countsByKind },
+    warnings: [...summary.warnings],
+    skippedFiles: [...summary.skippedFiles],
+    timestamp: summary.timestamp,
+  };
+}
+
 export function buildLibrarySexprCacheKey(
   sourceId: string,
   itemKind: 'symbol' | 'footprint' | 'part',
@@ -158,11 +203,12 @@ export function buildLibrarySexprCacheKey(
 }
 
 function makeGlobalSourceId(kind: LibrarySourceKind, name: string): string {
-  const slug = name
-    .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 48) || 'library';
+  const slug =
+    name
+      .trim()
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^[._-]+|[._-]+$/g, '')
+      .slice(0, 48) || 'library';
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID().slice(0, 8)
@@ -198,9 +244,15 @@ async function readFileBytes(file: FsLibFileLike): Promise<Uint8Array> {
   throw new Error(`Cannot read file "${file.name}": missing arrayBuffer() and text().`);
 }
 
+function normalizeFileArray(filesInput: FileList | ReadonlyArray<FsLibFileLike>): FsLibFileLike[] {
+  return Array.isArray(filesInput)
+    ? (filesInput as ReadonlyArray<FsLibFileLike>).slice()
+    : Array.from(filesInput as ArrayLike<FsLibFileLike>);
+}
+
 function shouldSkipPathSegment(segment: string): boolean {
   if (!segment || segment === '.' || segment === '..') return true;
-  if (segment === '.git' || segment === 'node_modules') return true;
+  if (segment === '__MACOSX' || segment === '.git' || segment === 'node_modules') return true;
   if (segment.startsWith('.')) return true;
   if (/^~.*\.lck$/i.test(segment)) return true;
   return false;
@@ -222,13 +274,161 @@ function extractPrettyLibName(relPath: string, fallbackLibName: string): string 
   return fallbackLibName || 'Local';
 }
 
-function isSupportedLibraryFilename(name: string): boolean {
-  return /\.(?:kicad_sym|kicad_mod|kicad_dbl)$/i.test(name);
+function isSymFilename(name: string): boolean {
+  return /\.kicad_sym$/i.test(name);
+}
+
+function isLegacyLibFilename(name: string): boolean {
+  return /\.lib$/i.test(name);
+}
+
+function isModFilename(name: string): boolean {
+  return /\.kicad_mod$/i.test(name);
+}
+
+function isDblFilename(name: string): boolean {
+  return /\.kicad_dbl$/i.test(name);
+}
+
+function isSqliteFilename(name: string): boolean {
+  return /\.(?:sqlite|db|sqlite3)$/i.test(name);
+}
+
+function isHttplibFilename(name: string): boolean {
+  return /\.kicad_httplib$/i.test(name);
+}
+
+function isZipFilename(name: string): boolean {
+  return /\.zip$/i.test(name);
 }
 
 function isLibraryTableFilename(name: string): boolean {
   const base = basenameOf(name).toLowerCase();
   return base === 'sym-lib-table' || base === 'fp-lib-table';
+}
+
+function isSupportedLibraryFilename(name: string): boolean {
+  return (
+    isSymFilename(name) ||
+    isLegacyLibFilename(name) ||
+    isModFilename(name) ||
+    isDblFilename(name) ||
+    isSqliteFilename(name) ||
+    isHttplibFilename(name)
+  );
+}
+
+function assertSafeArchivePath(rawPath: string): void {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) {
+    throw new Error('Invalid archive entry path: path must be non-empty.');
+  }
+  if (rawPath.startsWith('/')) {
+    throw new Error(`Unsafe archive entry path "${rawPath}": leading slash is not allowed.`);
+  }
+  if (/[\\\x00-\x1f]/.test(rawPath)) {
+    throw new Error(`Unsafe archive entry path "${rawPath}": backslash or control characters are not allowed.`);
+  }
+  const segments = rawPath.split('/');
+  for (const segment of segments) {
+    if (segment === '..' || UNSAFE_KEYS.has(segment)) {
+      throw new Error(`Unsafe archive entry path "${rawPath}": traversal or forbidden segment "${segment}".`);
+    }
+  }
+}
+
+function extractLibraryZip(
+  zipBytes: Uint8Array,
+): { filesMap: Map<string, Uint8Array>; skippedFiles: string[] } {
+  if (zipBytes.byteLength > MAX_WORKSPACE_BYTES) {
+    throw new Error(`Archive exceeds the ${MAX_WORKSPACE_BYTES} byte workspace limit.`);
+  }
+
+  const headerBudget = createBudget();
+  const seen = new Set<string>();
+  const skippedFiles: string[] = [];
+
+  const rawEntries = unzipSync(zipBytes, {
+    filter: (entry) => {
+      if (entry.name.endsWith('/')) return false;
+      assertSafeArchivePath(entry.name);
+      const segments = entry.name.split('/');
+      if (segments.some(shouldSkipPathSegment)) {
+        return false;
+      }
+      if (!isSupportedLibraryFilename(entry.name) && !isLibraryTableFilename(entry.name)) {
+        skippedFiles.push(entry.name);
+        return false;
+      }
+      if (seen.has(entry.name)) {
+        throw new Error(`Duplicate path in archive: ${entry.name}`);
+      }
+      seen.add(entry.name);
+      headerBudget(entry.originalSize);
+      return true;
+    },
+  });
+
+  const safeMapObj: Record<string, Uint8Array> = Object.assign(Object.create(null), rawEntries);
+  const actualBudget = createBudget();
+  const filesMap = new Map<string, Uint8Array>();
+
+  for (const key of Object.keys(safeMapObj)) {
+    assertSafeArchivePath(key);
+    const bytes = safeMapObj[key];
+    actualBudget(bytes.byteLength);
+    filesMap.set(key, new Uint8Array(bytes));
+  }
+
+  return { filesMap, skippedFiles };
+}
+
+function isStoredHandleWrapper(record: StoredHandleRecord): record is StoredHandleWrapper {
+  return (
+    typeof record === 'object' &&
+    record !== null &&
+    'handle' in record &&
+    typeof (record as StoredHandleWrapper).handle === 'object' &&
+    (record as StoredHandleWrapper).handle !== null
+  );
+}
+
+function unwrapStoredHandle(
+  record: StoredHandleRecord | null,
+): { handle: StoredLibraryHandle; relPath?: string } | null {
+  if (!record) return null;
+  if (isStoredHandleWrapper(record)) {
+    return {
+      handle: record.handle,
+      ...(record.relPath ? { relPath: record.relPath } : {}),
+    };
+  }
+  return { handle: record };
+}
+
+function parseStoredHttpAuth(raw: unknown): StoredHttpAuthBlob | null {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && typeof (parsed as { url?: unknown }).url === 'string') {
+        const obj = parsed as { url: string; token?: unknown; authScheme?: unknown };
+        return {
+          url: obj.url,
+          ...(typeof obj.token === 'string' && obj.token ? { token: obj.token } : {}),
+          authScheme: obj.authScheme === 'Bearer' ? 'Bearer' : 'Token',
+        };
+      }
+    } catch {
+      return null;
+    }
+  } else if (raw && typeof raw === 'object' && typeof (raw as { url?: unknown }).url === 'string') {
+    const obj = raw as { url: string; token?: unknown; authScheme?: unknown };
+    return {
+      url: obj.url,
+      ...(typeof obj.token === 'string' && obj.token ? { token: obj.token } : {}),
+      authScheme: obj.authScheme === 'Bearer' ? 'Bearer' : 'Token',
+    };
+  }
+  return null;
 }
 
 // ============================================================================
@@ -240,7 +440,8 @@ export class IndexedDbLibraryCache {
   private readonly memorySources = new Map<string, LibrarySourceConfig>();
   private readonly memoryEntries = new Map<string, IndexedLibraryEntry>();
   private readonly memorySexprs = new Map<string, StoredSexprRecord>();
-  private readonly memoryHandles = new Map<string, StoredLibraryHandle>();
+  private readonly memoryHandles = new Map<string, StoredHandleRecord>();
+  private readonly memoryBlobs = new Map<string, unknown>();
 
   private getIndexedDbFactory(): IDBFactory | null {
     try {
@@ -274,6 +475,7 @@ export class IndexedDbLibraryCache {
             LIBRARY_ENTRIES_STORE,
             LIBRARY_SEXPRS_STORE,
             LIBRARY_HANDLES_STORE,
+            LIBRARY_BLOBS_STORE,
           ]) {
             if (!db.objectStoreNames.contains(storeName)) {
               db.createObjectStore(storeName);
@@ -432,6 +634,7 @@ export class IndexedDbLibraryCache {
     const keysToDelete = existing.items
       .filter(
         (item) =>
+          item.key === sourceId ||
           item.key.startsWith(`${sourceId}::`) ||
           (item.value && typeof item.value === 'object' && item.value.sourceId === sourceId),
       )
@@ -585,13 +788,13 @@ export class IndexedDbLibraryCache {
     await this.deleteBySourceIdInStore(LIBRARY_SEXPRS_STORE, sourceId);
   }
 
-  async getHandle(sourceId: string): Promise<StoredLibraryHandle | null> {
+  async getHandle(sourceId: string): Promise<StoredHandleRecord | null> {
     try {
       const res = await this.runStoreRequest<unknown>(LIBRARY_HANDLES_STORE, 'readonly', (store) =>
         store.get(sourceId),
       );
       if (res.ok && res.value !== undefined && res.value !== null) {
-        return res.value as StoredLibraryHandle;
+        return res.value as StoredHandleRecord;
       }
     } catch {
       // Fallback to in-memory handles map
@@ -599,7 +802,7 @@ export class IndexedDbLibraryCache {
     return this.memoryHandles.get(sourceId) ?? null;
   }
 
-  async putHandle(sourceId: string, handle: StoredLibraryHandle): Promise<void> {
+  async putHandle(sourceId: string, handle: StoredHandleRecord): Promise<void> {
     this.memoryHandles.set(sourceId, handle);
     try {
       await this.runStoreRequest(LIBRARY_HANDLES_STORE, 'readwrite', (store) =>
@@ -621,16 +824,57 @@ export class IndexedDbLibraryCache {
     }
   }
 
+  async getBlob<T = unknown>(key: string): Promise<T | null> {
+    try {
+      const res = await this.runStoreRequest<unknown>(LIBRARY_BLOBS_STORE, 'readonly', (store) =>
+        store.get(key),
+      );
+      if (res.ok && res.value !== undefined && res.value !== null) {
+        return res.value as T;
+      }
+    } catch {
+      // Fallback to in-memory blobs map
+    }
+    const mem = this.memoryBlobs.get(key);
+    return mem !== undefined ? (mem as T) : null;
+  }
+
+  async putBlob(key: string, value: unknown): Promise<void> {
+    const storedVal =
+      value instanceof Uint8Array
+        ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice()
+        : value;
+    this.memoryBlobs.set(key, storedVal);
+    try {
+      await this.runStoreRequest(LIBRARY_BLOBS_STORE, 'readwrite', (store) =>
+        store.put(storedVal, key),
+      );
+    } catch {
+      // In-memory fallback already populated
+    }
+  }
+
+  async deleteBlobsForSource(sourceId: string): Promise<void> {
+    for (const key of Array.from(this.memoryBlobs.keys())) {
+      if (key === sourceId || key.startsWith(`${sourceId}::`)) {
+        this.memoryBlobs.delete(key);
+      }
+    }
+    await this.deleteBySourceIdInStore(LIBRARY_BLOBS_STORE, sourceId);
+  }
+
   async clear(): Promise<void> {
     this.memorySources.clear();
     this.memoryEntries.clear();
     this.memorySexprs.clear();
     this.memoryHandles.clear();
+    this.memoryBlobs.clear();
     for (const storeName of [
       LIBRARY_SOURCES_STORE,
       LIBRARY_ENTRIES_STORE,
       LIBRARY_SEXPRS_STORE,
       LIBRARY_HANDLES_STORE,
+      LIBRARY_BLOBS_STORE,
     ]) {
       await this.runStoreTransaction(storeName, 'readwrite', (store) => {
         store.clear();
@@ -640,31 +884,42 @@ export class IndexedDbLibraryCache {
 }
 
 // ============================================================================
-// 2. Indexing Helpers (.kicad_sym, .kicad_mod, .kicad_dbl)
+// 2. Indexing Helpers (.kicad_sym, .lib, .kicad_sch, .kicad_mod)
 // ============================================================================
 
-function indexSymFileContent(params: {
+function buildSymbolEntriesFromParsed(params: {
+  parsedSymbols: ParsedKiCadSymbol[];
   sourceId: string;
   sourceName: string;
   scope: LibrarySourceScope;
   libraryName: string;
   path: string;
-  text: string;
+  idPrefix: string;
+  embeddedMode?: boolean;
 }): {
   entries: IndexedLibraryEntry[];
   sexprs: Array<{ key: string; sourceId: string; sexpr: string }>;
 } {
-  const parsedSymbols = parseKiCadSymLibrary(params.text);
   const entries: IndexedLibraryEntry[] = [];
   const sexprs: Array<{ key: string; sourceId: string; sexpr: string }> = [];
   const seenIds = new Set<string>();
 
-  for (const sym of parsedSymbols) {
-    const libId = `${params.libraryName}:${sym.name}`;
+  for (const sym of params.parsedSymbols) {
+    let entryName = sym.name;
+    let entryLibName = params.libraryName;
+    let libId = `${params.libraryName}:${sym.name}`;
+
+    if (params.embeddedMode && sym.name.includes(':')) {
+      const colonIdx = sym.name.indexOf(':');
+      entryLibName = sym.name.slice(0, colonIdx).trim() || params.libraryName;
+      entryName = sym.name.slice(colonIdx + 1).trim() || sym.name;
+      libId = sym.name;
+    }
+
     const entryId =
       params.scope === 'project'
-        ? `ProjectSym:${libId}`
-        : `GlobalSym:${params.sourceId}:${libId}`;
+        ? `${params.idPrefix}:${libId}`
+        : `${params.idPrefix}:${params.sourceId}:${libId}`;
     if (seenIds.has(entryId)) continue;
     seenIds.add(entryId);
 
@@ -676,9 +931,9 @@ function indexSymFileContent(params: {
       setSafeField(fields, 'Description', fields.ki_description);
     }
     if (!fields.Value) {
-      setSafeField(fields, 'Value', sym.name);
+      setSafeField(fields, 'Value', entryName);
     }
-    setSafeField(fields, 'Library', params.libraryName);
+    setSafeField(fields, 'Library', entryLibName);
     setSafeField(fields, 'Scope', params.scope === 'project' ? 'Project' : 'Global');
 
     const footprintProp = fields.Footprint?.trim() || undefined;
@@ -690,8 +945,8 @@ function indexSymFileContent(params: {
       sourceName: params.sourceName,
       scope: params.scope,
       itemKind: 'symbol',
-      name: sym.name,
-      libraryName: params.libraryName,
+      name: entryName,
+      libraryName: entryLibName,
       libId,
       refPrefix: sym.refPrefix || 'U',
       symbolLibId: libId,
@@ -709,6 +964,72 @@ function indexSymFileContent(params: {
   }
 
   return { entries, sexprs };
+}
+
+function indexSymFileContent(params: {
+  sourceId: string;
+  sourceName: string;
+  scope: LibrarySourceScope;
+  libraryName: string;
+  path: string;
+  text: string;
+}): {
+  entries: IndexedLibraryEntry[];
+  sexprs: Array<{ key: string; sourceId: string; sexpr: string }>;
+} {
+  return buildSymbolEntriesFromParsed({
+    parsedSymbols: parseKiCadSymLibrary(params.text),
+    sourceId: params.sourceId,
+    sourceName: params.sourceName,
+    scope: params.scope,
+    libraryName: params.libraryName,
+    path: params.path,
+    idPrefix: params.scope === 'project' ? 'ProjectSym' : 'GlobalSym',
+  });
+}
+
+function indexLegacyLibFileContent(params: {
+  sourceId: string;
+  sourceName: string;
+  scope: LibrarySourceScope;
+  libraryName: string;
+  path: string;
+  text: string;
+}): {
+  entries: IndexedLibraryEntry[];
+  sexprs: Array<{ key: string; sourceId: string; sexpr: string }>;
+} {
+  return buildSymbolEntriesFromParsed({
+    parsedSymbols: parseKiCadLegacyLib(params.text, params.libraryName),
+    sourceId: params.sourceId,
+    sourceName: params.sourceName,
+    scope: params.scope,
+    libraryName: params.libraryName,
+    path: params.path,
+    idPrefix: params.scope === 'project' ? 'ProjectLegacySym' : 'GlobalLegacySym',
+  });
+}
+
+function indexEmbeddedSchFileContent(params: {
+  sourceId: string;
+  sourceName: string;
+  libraryName: string;
+  path: string;
+  text: string;
+}): {
+  entries: IndexedLibraryEntry[];
+  sexprs: Array<{ key: string; sourceId: string; sexpr: string }>;
+} {
+  return buildSymbolEntriesFromParsed({
+    parsedSymbols: extractLibSymbolsFromKiCadSch(params.text),
+    sourceId: params.sourceId,
+    sourceName: params.sourceName,
+    scope: 'project',
+    libraryName: params.libraryName,
+    path: params.path,
+    idPrefix: `ProjectEmbed:${params.path}`,
+    embeddedMode: true,
+  });
 }
 
 function indexModFileContent(params: {
@@ -780,67 +1101,6 @@ function indexModFileContent(params: {
   };
 }
 
-function indexDblFileContent(params: {
-  sourceId: string;
-  sourceName: string;
-  scope: LibrarySourceScope;
-  path: string;
-  text: string;
-}): IndexedLibraryEntry[] {
-  const fileStem = stripExt(basenameOf(params.path), /\.kicad_dbl$/i);
-  let dblName = fileStem;
-  let dblDescr = '';
-  const tableNames: string[] = [];
-
-  try {
-    const parsed = JSON.parse(params.text) as {
-      name?: unknown;
-      description?: unknown;
-      libraries?: Array<{ name?: unknown }>;
-    };
-    if (parsed && typeof parsed === 'object') {
-      if (typeof parsed.name === 'string' && parsed.name.trim()) {
-        dblName = parsed.name.trim();
-      }
-      if (typeof parsed.description === 'string' && parsed.description.trim()) {
-        dblDescr = parsed.description.trim();
-      }
-      if (Array.isArray(parsed.libraries)) {
-        for (const lib of parsed.libraries) {
-          if (lib && typeof lib.name === 'string' && lib.name.trim()) {
-            tableNames.push(lib.name.trim());
-          }
-        }
-      }
-    }
-  } catch {
-    // Keep metadata fallback even if .kicad_dbl JSON has syntax issues
-  }
-
-  const stageNote = 'Metadata indexed (SQLite querying in Stage 2D)';
-  const targets = tableNames.length > 0 ? tableNames : [dblName];
-  return targets.map((tableName, idx) => {
-    const fields: Record<string, string> = {};
-    setSafeField(fields, 'Description', dblDescr ? `${dblDescr} — ${stageNote}` : stageNote);
-    setSafeField(fields, 'Library', dblName);
-    setSafeField(fields, 'Type', 'sqlite_dbl');
-    setSafeField(fields, 'Scope', params.scope === 'project' ? 'Project' : 'Global');
-    return {
-      id: `GlobalDBL:${params.sourceId}:${fileStem}:${idx}:${tableName}`,
-      sourceId: params.sourceId,
-      sourceName: params.sourceName,
-      scope: params.scope,
-      itemKind: 'part',
-      name: tableName,
-      libraryName: dblName,
-      libId: `${dblName}:${tableName}`,
-      refPrefix: 'U',
-      fields,
-      path: params.path,
-    };
-  });
-}
-
 // ============================================================================
 // 3. BaseLibraryRegistry (BaseLibraryResolver + LibraryManagerService)
 // ============================================================================
@@ -857,6 +1117,8 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
   private globalSources: LibrarySourceConfig[] = [];
   private readonly globalEntriesBySource = new Map<string, IndexedLibraryEntry[]>();
   private readonly globalSexprs = new Map<string, string>();
+
+  private lastImportSummary: LibraryImportSummary | null = null;
 
   constructor(options?: BaseLibraryRegistryOptions) {
     this.cache = options?.cache ?? new IndexedDbLibraryCache();
@@ -888,6 +1150,37 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
 
   getGlobalSources(): LibrarySourceConfig[] {
     return this.globalSources.map(cloneSourceConfig);
+  }
+
+  getLastImportSummary(): LibraryImportSummary | null {
+    return this.lastImportSummary ? cloneImportSummary(this.lastImportSummary) : null;
+  }
+
+  clearLastImportSummary(): void {
+    this.lastImportSummary = null;
+    this.notify();
+  }
+
+  private recordImportSummary(
+    addedSources: LibrarySourceConfig[],
+    warnings: string[],
+    skippedFiles: string[],
+  ): void {
+    const countsByKind: Partial<Record<LibrarySourceKind, number>> = {};
+    let totalItems = 0;
+    for (const src of addedSources) {
+      countsByKind[src.kind] = (countsByKind[src.kind] ?? 0) + 1;
+      totalItems += src.itemCount ?? 0;
+    }
+    this.lastImportSummary = {
+      addedSources: addedSources.map(cloneSourceConfig),
+      totalSources: addedSources.length,
+      totalItems,
+      countsByKind,
+      warnings: [...warnings],
+      skippedFiles: [...skippedFiles],
+      timestamp: new Date().toISOString(),
+    };
   }
 
   getIndexedEntries(): IndexedLibraryEntry[] {
@@ -956,6 +1249,12 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     const mappedFpNicknames = new Map<string, string[]>();
     const disabledFpDirs = new Set<string>();
 
+    const hasDirContent = (dirPath: string): boolean => {
+      if (files.has(dirPath)) return true;
+      const prefix = `${dirPath}/`;
+      return allPaths.some((p) => p.startsWith(prefix));
+    };
+
     const collectTableMappings = (
       tablePath: string,
       expectedKind: 'sym' | 'fp',
@@ -976,24 +1275,50 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
           entry.uri,
           projectDir || tableDir,
         );
-        if (!resolved) {
+        if (isTableInclude && resolved && files.has(resolved)) {
+          collectTableMappings(resolved, expectedKind, projectDir, visited);
           continue;
         }
-        if (isTableInclude && files.has(resolved)) {
-          collectTableMappings(resolved, expectedKind, projectDir, visited);
+
+        const existsLocally =
+          resolved !== null &&
+          (expectedKind === 'sym' ? files.has(resolved) : hasDirContent(resolved));
+
+        if (!resolved || !existsLocally) {
+          const kind: LibrarySourceKind = expectedKind === 'sym' ? 'kicad_sym' : 'kicad_pretty';
+          const format: LibrarySourceFormat =
+            expectedKind === 'sym' ? 'sym_lib_table' : 'fp_lib_table';
+          const enabled = !entry.disabled;
+          this.projectSources.push({
+            id: makeProjectSourceId(kind, entry.name, entry.uri || resolved || entry.name),
+            name: entry.name,
+            kind,
+            format,
+            scope: 'project',
+            enabled,
+            location: entry.uri,
+            ...(entry.descr ? { description: entry.descr } : {}),
+            itemCount: 0,
+            updatedAt: nowIso,
+            status: enabled ? 'missing_local' : 'disabled',
+            readonly: true,
+          });
           continue;
         }
 
         if (entry.disabled) {
           if (expectedKind === 'sym') {
             disabledSymPaths.add(resolved);
+            const isLegacy = isLegacyLibFilename(resolved);
             this.projectSources.push({
-              id: makeProjectSourceId('kicad_sym', entry.name, resolved),
+              id: makeProjectSourceId(isLegacy ? 'kicad_lib' : 'kicad_sym', entry.name, resolved),
               name: entry.name,
-              kind: 'kicad_sym',
+              kind: isLegacy ? 'kicad_lib' : 'kicad_sym',
+              format: isLegacy ? 'kicad_lib' : 'kicad_sym',
               scope: 'project',
               enabled: false,
               location: resolved,
+              ...(entry.descr ? { description: entry.descr } : {}),
               itemCount: 0,
               updatedAt: nowIso,
               status: 'disabled',
@@ -1005,9 +1330,11 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
               id: makeProjectSourceId('kicad_pretty', entry.name, resolved),
               name: entry.name,
               kind: 'kicad_pretty',
+              format: 'kicad_pretty',
               scope: 'project',
               enabled: false,
               location: resolved,
+              ...(entry.descr ? { description: entry.descr } : {}),
               itemCount: 0,
               updatedAt: nowIso,
               status: 'disabled',
@@ -1041,32 +1368,46 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       }
     }
 
-    // 1. Index .kicad_sym files
+    // 1. Index .kicad_sym and legacy .lib files
     for (const p of allPaths) {
       if (p.split('/').some((seg) => seg === '.git' || /^~.*\.lck$/i.test(seg))) continue;
-      if (!/\.kicad_sym$/i.test(p)) continue;
+      const isSym = isSymFilename(p);
+      const isLegacy = isLegacyLibFilename(p);
+      if (!isSym && !isLegacy) continue;
       if (disabledSymPaths.has(p)) continue;
 
       const bytes = files.get(p);
       if (!bytes) continue;
       const text = utf8Decoder.decode(bytes);
-      const fallbackLibName = stripExt(basenameOf(p), /\.kicad_sym$/i);
+      const fallbackLibName = stripExt(basenameOf(p), isSym ? /\.kicad_sym$/i : /\.lib$/i);
       const nicknames = mappedSymNicknames.get(p) ?? [fallbackLibName];
 
       for (const libName of nicknames) {
-        const sourceId = makeProjectSourceId('kicad_sym', libName, p);
-        const indexed = indexSymFileContent({
-          sourceId,
-          sourceName: libName,
-          scope: 'project',
-          libraryName: libName,
-          path: p,
-          text,
-        });
+        const kind: LibrarySourceKind = isSym ? 'kicad_sym' : 'kicad_lib';
+        const format: LibrarySourceFormat = isSym ? 'kicad_sym' : 'kicad_lib';
+        const sourceId = makeProjectSourceId(kind, libName, p);
+        const indexed = isSym
+          ? indexSymFileContent({
+              sourceId,
+              sourceName: libName,
+              scope: 'project',
+              libraryName: libName,
+              path: p,
+              text,
+            })
+          : indexLegacyLibFileContent({
+              sourceId,
+              sourceName: libName,
+              scope: 'project',
+              libraryName: libName,
+              path: p,
+              text,
+            });
         this.projectSources.push({
           id: sourceId,
           name: libName,
-          kind: 'kicad_sym',
+          kind,
+          format,
           scope: 'project',
           enabled: true,
           location: p,
@@ -1090,7 +1431,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
 
     for (const p of allPaths) {
       if (p.split('/').some((seg) => seg === '.git' || /^~.*\.lck$/i.test(seg))) continue;
-      if (!/\.kicad_mod$/i.test(p)) continue;
+      if (!isModFilename(p)) continue;
 
       const segments = p.split('/');
       let prettyDir: string | null = null;
@@ -1144,6 +1485,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
           id: sourceId,
           name: libName,
           kind: 'kicad_pretty',
+          format: 'kicad_pretty',
           scope: 'project',
           enabled: true,
           location: prettyDir,
@@ -1174,6 +1516,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         id: sourceId,
         name: fpStem,
         kind: 'kicad_pretty',
+        format: 'kicad_mod',
         scope: 'project',
         enabled: true,
         location: modPath,
@@ -1190,12 +1533,70 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       }
     }
 
+    // 3. Scan .kicad_sch files for embedded (lib_symbols ...)
+    for (const p of allPaths) {
+      if (p.split('/').some((seg) => seg === '.git' || /^~.*\.lck$/i.test(seg))) continue;
+      if (!/\.kicad_sch$/i.test(p)) continue;
+
+      const bytes = files.get(p);
+      if (!bytes) continue;
+      const text = utf8Decoder.decode(bytes);
+      const fileBase = basenameOf(p);
+      const fallbackLibName = stripExt(fileBase, /\.kicad_sch$/i);
+      const sourceName = `Embedded (${fileBase})`;
+      const sourceId = makeProjectSourceId('kicad_sym', sourceName, p);
+
+      const indexed = indexEmbeddedSchFileContent({
+        sourceId,
+        sourceName,
+        libraryName: fallbackLibName,
+        path: p,
+        text,
+      });
+
+      if (indexed.entries.length === 0) continue;
+
+      this.projectSources.push({
+        id: sourceId,
+        name: sourceName,
+        kind: 'kicad_sym',
+        format: 'kicad_sch_embedded',
+        scope: 'project',
+        enabled: true,
+        location: p,
+        itemCount: indexed.entries.length,
+        updatedAt: nowIso,
+        status: 'ready',
+        readonly: true,
+        embedded: true,
+      });
+      for (const entry of indexed.entries) {
+        this.projectEntries.push(entry);
+      }
+      for (const item of indexed.sexprs) {
+        this.projectSexprs.set(item.key, item.sexpr);
+      }
+    }
+
     this.notify();
   }
 
   // --------------------------------------------------------------------------
   // Global Hydration & Persistence
   // --------------------------------------------------------------------------
+
+  private computeHydratedStatus(
+    enabled: boolean,
+    prevStatus: LibrarySourceStatus | undefined,
+    entryCount: number,
+  ): LibrarySourceStatus {
+    if (!enabled) return 'disabled';
+    if (prevStatus === 'needs_db') return 'needs_db';
+    if (prevStatus === 'missing_local') return 'missing_local';
+    if (prevStatus === 'error') return 'error';
+    if (prevStatus === 'needs_reconnect' && entryCount === 0) return 'needs_reconnect';
+    return 'ready';
+  }
 
   async hydrate(profileLibraries?: LibrarySourceConfig[]): Promise<LibrarySourceConfig[]> {
     const [cachedSources, cachedEntries, cachedSexprs] = await Promise.all([
@@ -1235,13 +1636,11 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         if (cached) {
           const entryCount =
             this.globalEntriesBySource.get(cached.id)?.length ?? cached.itemCount ?? 0;
-          const nextStatus: LibrarySourceStatus = !profSrc.enabled
-            ? 'disabled'
-            : cached.status === 'error'
-              ? 'error'
-              : cached.status === 'needs_reconnect' && entryCount === 0
-                ? 'needs_reconnect'
-                : 'ready';
+          const nextStatus = this.computeHydratedStatus(
+            Boolean(profSrc.enabled),
+            cached.status,
+            entryCount,
+          );
           const merged: LibrarySourceConfig = {
             ...cached,
             name: profSrc.name || cached.name,
@@ -1252,28 +1651,29 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
           reconciledById.set(merged.id, merged);
           await this.cache.putSource(merged);
         } else {
+          const preservedStatus: LibrarySourceStatus = !profSrc.enabled
+            ? 'disabled'
+            : profSrc.status === 'needs_db'
+              ? 'needs_db'
+              : profSrc.status === 'missing_local'
+                ? 'missing_local'
+                : 'needs_reconnect';
           const uncached: LibrarySourceConfig = {
             ...cloneSourceConfig(profSrc),
             scope: 'global',
-            status: profSrc.enabled ? 'needs_reconnect' : 'disabled',
+            status: preservedStatus,
           };
           reconciledById.set(uncached.id, uncached);
         }
       }
     }
 
-    // Preserve any cached global sources not present in profileLibraries (e.g. fresh/unflushed profile)
+    // Preserve any cached global sources not present in profileLibraries
     for (const [id, cached] of cachedById) {
       if (!reconciledById.has(id)) {
         const entryCount =
           this.globalEntriesBySource.get(cached.id)?.length ?? cached.itemCount ?? 0;
-        const status: LibrarySourceStatus = !cached.enabled
-          ? 'disabled'
-          : cached.status === 'error'
-            ? 'error'
-            : cached.status === 'needs_reconnect' && entryCount === 0
-              ? 'needs_reconnect'
-              : 'ready';
+        const status = this.computeHydratedStatus(cached.enabled, cached.status, entryCount);
         reconciledById.set(id, {
           ...cached,
           itemCount: entryCount,
@@ -1302,21 +1702,37 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     }
 
     const dirHandle = await picker({ mode: 'read' });
-    const filesMap = await this.readDirectoryHandleFiles(dirHandle);
-    const kind: LibrarySourceKind = /\.pretty$/i.test(dirHandle.name) ? 'kicad_pretty' : 'folder';
-    const sourceId = makeGlobalSourceId(kind, dirHandle.name);
+    return await this.addDirectoryHandle(dirHandle);
+  }
 
-    const source = await this.indexAndStoreGlobalFolder({
-      sourceId,
-      name: dirHandle.name,
-      kind,
-      location: dirHandle.name,
+  async addDirectoryHandle(dirHandle: unknown): Promise<LibrarySourceConfig[]> {
+    const handle = dirHandle as FsLibDirectoryHandleLike | null | undefined;
+    if (!handle || handle.kind !== 'directory') {
+      throw new Error('Invalid directory handle provided.');
+    }
+
+    const filesMap = await this.readDirectoryHandleFiles(handle);
+    if (filesMap.size === 0) {
+      throw new Error(
+        `No supported library files found in folder "${handle.name}". Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+      );
+    }
+
+    const result = await this.indexAndStoreGlobalBatch({
       files: filesMap,
-      enabled: true,
+      rootLabel: handle.name,
+      dirHandle: handle,
     });
-    await this.cache.putHandle(source.id, dirHandle);
+
+    if (result.addedSources.length === 0) {
+      throw new Error(
+        `No supported library files found in folder "${handle.name}". Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+      );
+    }
+
+    this.recordImportSummary(result.addedSources, result.warnings, result.skippedFiles);
     this.notify();
-    return [cloneSourceConfig(source)];
+    return result.addedSources.map(cloneSourceConfig);
   }
 
   async addFilesFromPicker(): Promise<LibrarySourceConfig[]> {
@@ -1329,55 +1745,88 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       throw new Error('File System Access API (showOpenFilePicker) is not supported in this browser.');
     }
 
-    const handles = await picker({
-      multiple: true,
-      excludeAcceptAllOption: false,
-      types: [
-        {
-          description: 'KiCad Library Files (.kicad_sym, .kicad_mod, .kicad_dbl)',
-          accept: {
-            'text/plain': ['.kicad_sym', '.kicad_mod'],
-            'application/json': ['.kicad_dbl'],
-          },
-        },
-      ],
-    });
+    // Chromium rejects extensions containing underscores in showOpenFilePicker({ types }).
+    // Call without `types` so users can pick any KiCad library format cleanly.
+    const handles = await picker({ multiple: true });
+    if (handles.length === 0) {
+      return [];
+    }
 
-    const added: LibrarySourceConfig[] = [];
+    const zipItems: Array<{ name: string; bytes: Uint8Array }> = [];
+    const looseFiles = new Map<string, Uint8Array>();
+    const fileHandles = new Map<string, FsLibFileHandleLike>();
+    const skippedFiles: string[] = [];
+
     for (const handle of handles) {
-      if (!isSupportedLibraryFilename(handle.name)) continue;
       const file = await handle.getFile();
-      const bytes = await readFileBytes(file);
-      const source = await this.indexAndStoreSingleGlobalFile({
-        fileName: handle.name,
-        location: handle.name,
-        bytes,
-      });
-      if (source) {
-        await this.cache.putHandle(source.id, handle);
-        added.push(cloneSourceConfig(source));
+      if (isZipFilename(handle.name)) {
+        const bytes = await readFileBytes(file);
+        zipItems.push({ name: handle.name, bytes });
+      } else if (isSupportedLibraryFilename(handle.name) || isLibraryTableFilename(handle.name)) {
+        const bytes = await readFileBytes(file);
+        looseFiles.set(handle.name, bytes);
+        fileHandles.set(handle.name, handle);
+      } else {
+        skippedFiles.push(handle.name);
       }
     }
 
-    if (added.length > 0) {
+    if (zipItems.length === 0 && looseFiles.size === 0) {
+      throw new Error(
+        `Unsupported file(s) selected: ${skippedFiles.join(', ')}. Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+      );
+    }
+
+    const addedSources: LibrarySourceConfig[] = [];
+    const warnings: string[] = [];
+    const allSkipped: string[] = [...skippedFiles];
+
+    for (const zip of zipItems) {
+      const extracted = extractLibraryZip(zip.bytes);
+      allSkipped.push(...extracted.skippedFiles);
+      if (extracted.filesMap.size === 0) {
+        warnings.push(`Archive "${zip.name}" contained no supported library files.`);
+        continue;
+      }
+      const batch = await this.indexAndStoreGlobalBatch({
+        files: extracted.filesMap,
+        rootLabel: stripExt(zip.name, /\.zip$/i),
+      });
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      allSkipped.push(...batch.skippedFiles);
+    }
+
+    if (looseFiles.size > 0) {
+      const batch = await this.indexAndStoreGlobalBatch({
+        files: looseFiles,
+        fileHandles,
+      });
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      allSkipped.push(...batch.skippedFiles);
+    }
+
+    this.recordImportSummary(addedSources, warnings, allSkipped);
+    if (addedSources.length > 0) {
       this.notify();
     }
-    return added;
+    return addedSources.map(cloneSourceConfig);
   }
 
   async addFilesFromInput(
     filesInput: FileList | ReadonlyArray<FsLibFileLike>,
   ): Promise<LibrarySourceConfig[]> {
-    const files: ReadonlyArray<FsLibFileLike> = Array.isArray(filesInput)
-      ? (filesInput as ReadonlyArray<FsLibFileLike>)
-      : Array.from(filesInput as ArrayLike<FsLibFileLike>);
-
+    const files = normalizeFileArray(filesInput);
     if (files.length === 0) {
       return [];
     }
 
     const folderBatches = new Map<string, Map<string, Uint8Array>>();
-    const standaloneFiles: Array<{ name: string; bytes: Uint8Array }> = [];
+    const folderSkipped = new Map<string, string[]>();
+    const zipItems: Array<{ name: string; bytes: Uint8Array }> = [];
+    const looseFiles = new Map<string, Uint8Array>();
+    const skippedFiles: string[] = [];
 
     for (const file of files) {
       const relRaw = (file.webkitRelativePath ?? '').replaceAll('\\', '/').trim();
@@ -1387,59 +1836,411 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         const rootFolder = parts[0];
         const innerPath = parts.slice(1).join('/');
         if (parts.slice(1).some(shouldSkipPathSegment)) continue;
+
+        if (!folderBatches.has(rootFolder)) {
+          folderBatches.set(rootFolder, new Map<string, Uint8Array>());
+          folderSkipped.set(rootFolder, []);
+        }
         if (!isSupportedLibraryFilename(innerPath) && !isLibraryTableFilename(innerPath)) {
+          folderSkipped.get(rootFolder)!.push(innerPath);
           continue;
         }
         const bytes = await readFileBytes(file);
-        let map = folderBatches.get(rootFolder);
-        if (!map) {
-          map = new Map<string, Uint8Array>();
-          folderBatches.set(rootFolder, map);
-        }
-        map.set(innerPath, bytes);
-      } else {
-        if (!isSupportedLibraryFilename(file.name)) continue;
+        folderBatches.get(rootFolder)!.set(innerPath, bytes);
+      } else if (isZipFilename(file.name)) {
         const bytes = await readFileBytes(file);
-        standaloneFiles.push({ name: file.name, bytes });
+        zipItems.push({ name: file.name, bytes });
+      } else if (isSupportedLibraryFilename(file.name) || isLibraryTableFilename(file.name)) {
+        const bytes = await readFileBytes(file);
+        looseFiles.set(file.name, bytes);
+      } else {
+        skippedFiles.push(file.name);
       }
     }
 
-    const added: LibrarySourceConfig[] = [];
+    if (folderBatches.size === 0 && zipItems.length === 0 && looseFiles.size === 0) {
+      throw new Error(
+        `Unsupported file(s) selected: ${skippedFiles.join(', ')}. Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+      );
+    }
+
+    const addedSources: LibrarySourceConfig[] = [];
+    const warnings: string[] = [];
+    const allSkipped: string[] = [...skippedFiles];
 
     for (const [rootName, filesMap] of folderBatches) {
-      const kind: LibrarySourceKind = /\.pretty$/i.test(rootName) ? 'kicad_pretty' : 'folder';
-      const sourceId = makeGlobalSourceId(kind, rootName);
-      const source = await this.indexAndStoreGlobalFolder({
-        sourceId,
-        name: rootName,
-        kind,
-        location: rootName,
+      allSkipped.push(...(folderSkipped.get(rootName) ?? []));
+      if (filesMap.size === 0) {
+        throw new Error(
+          `No supported library files found in folder "${rootName}". Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+        );
+      }
+      const batch = await this.indexAndStoreGlobalBatch({
         files: filesMap,
-        enabled: true,
+        rootLabel: rootName,
       });
-      added.push(cloneSourceConfig(source));
+      if (batch.addedSources.length === 0) {
+        throw new Error(
+          `No supported library files found in folder "${rootName}". Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
+        );
+      }
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      allSkipped.push(...batch.skippedFiles);
     }
 
-    for (const item of standaloneFiles) {
-      const source = await this.indexAndStoreSingleGlobalFile({
-        fileName: item.name,
-        location: item.name,
-        bytes: item.bytes,
+    for (const zip of zipItems) {
+      const extracted = extractLibraryZip(zip.bytes);
+      allSkipped.push(...extracted.skippedFiles);
+      if (extracted.filesMap.size === 0) {
+        warnings.push(`Archive "${zip.name}" contained no supported library files.`);
+        continue;
+      }
+      const batch = await this.indexAndStoreGlobalBatch({
+        files: extracted.filesMap,
+        rootLabel: stripExt(zip.name, /\.zip$/i),
       });
-      if (source) {
-        added.push(cloneSourceConfig(source));
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      allSkipped.push(...batch.skippedFiles);
+    }
+
+    if (looseFiles.size > 0) {
+      const batch = await this.indexAndStoreGlobalBatch({
+        files: looseFiles,
+      });
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      allSkipped.push(...batch.skippedFiles);
+    }
+
+    this.recordImportSummary(addedSources, warnings, allSkipped);
+    if (addedSources.length > 0) {
+      this.notify();
+    }
+    return addedSources.map(cloneSourceConfig);
+  }
+
+  async addSqliteFromInput(
+    filesInput: FileList | ReadonlyArray<FsLibFileLike>,
+    options?: { nickname?: string; attachToSourceId?: string },
+  ): Promise<LibrarySourceConfig[]> {
+    if (options?.attachToSourceId) {
+      const attached = await this.attachSqliteToSource(options.attachToSourceId, filesInput);
+      return attached ? [attached] : [];
+    }
+
+    const files = normalizeFileArray(filesInput);
+    if (files.length === 0) {
+      return [];
+    }
+
+    const filesMap = new Map<string, Uint8Array>();
+    const skippedFiles: string[] = [];
+
+    for (const file of files) {
+      if (isDblFilename(file.name) || isSqliteFilename(file.name)) {
+        filesMap.set(file.name, await readFileBytes(file));
+      } else {
+        skippedFiles.push(file.name);
       }
     }
 
-    if (added.length > 0) {
+    if (filesMap.size === 0) {
+      throw new Error(
+        'Please select a .kicad_dbl file and/or a SQLite database (.sqlite, .db, .sqlite3).',
+      );
+    }
+
+    const batch = await this.indexAndStoreGlobalBatch({
+      files: filesMap,
+      overrideName: options?.nickname?.trim() || undefined,
+    });
+
+    this.recordImportSummary(batch.addedSources, batch.warnings, [
+      ...skippedFiles,
+      ...batch.skippedFiles,
+    ]);
+    if (batch.addedSources.length > 0) {
       this.notify();
     }
-    return added;
+    return batch.addedSources.map(cloneSourceConfig);
+  }
+
+  async attachSqliteToSource(
+    sourceId: string,
+    filesInput: FileList | ReadonlyArray<FsLibFileLike>,
+  ): Promise<LibrarySourceConfig | null> {
+    const idx = this.globalSources.findIndex((s) => s.id === sourceId);
+    if (idx < 0) {
+      return null;
+    }
+    const current = this.globalSources[idx];
+    const files = normalizeFileArray(filesInput);
+    const sqliteFile = files.find((f) => isSqliteFilename(f.name));
+    if (!sqliteFile) {
+      throw new Error(
+        'Please select a SQLite database file (.sqlite, .db, .sqlite3) to attach.',
+      );
+    }
+
+    const sqliteBytes = await readFileBytes(sqliteFile);
+    await this.cache.putBlob(`${sourceId}::sqlite`, sqliteBytes);
+
+    const rawDbl = await this.cache.getBlob<unknown>(`${sourceId}::dbl`);
+    const dblText = typeof rawDbl === 'string' ? rawDbl : null;
+
+    let entries: IndexedLibraryEntry[];
+    let nextFormat: LibrarySourceFormat = current.format ?? 'sqlite_dbl';
+    if (dblText) {
+      const dblConfig = parseKicadDblConfig(dblText);
+      entries = await queryKicadDblDatabase(sqliteBytes, dblConfig, {
+        sourceId,
+        sourceName: current.name,
+        scope: 'global',
+        path: current.location ?? sqliteFile.name,
+      });
+      nextFormat = 'sqlite_dbl';
+    } else {
+      entries = await autoDiscoverSqliteDatabase(sqliteBytes, {
+        sourceId,
+        sourceName: current.name,
+        scope: 'global',
+        path: current.location ?? sqliteFile.name,
+      });
+      nextFormat = 'sqlite_auto';
+    }
+
+    const updated: LibrarySourceConfig = {
+      ...current,
+      format: nextFormat,
+      itemCount: entries.length,
+      status: current.enabled ? 'ready' : 'disabled',
+      error: undefined,
+      updatedAt: new Date().toISOString(),
+      location: current.location
+        ? current.location.includes(sqliteFile.name)
+          ? current.location
+          : `${current.location} (${sqliteFile.name})`
+        : sqliteFile.name,
+    };
+
+    await this.commitGlobalSource(updated, entries, []);
+    this.notify();
+    return cloneSourceConfig(updated);
+  }
+
+  async addHttpSource(config: LibraryHttpSourceInput): Promise<LibrarySourceConfig> {
+    const rootUrl = validateHttpLibraryUrl(config.url);
+    const token =
+      typeof config.token === 'string' && config.token.trim().length > 0
+        ? config.token.trim()
+        : undefined;
+    if (token && /[\r\n\0]/.test(token)) {
+      throw new Error('HTTP library token must not contain CR, LF, or NUL characters.');
+    }
+    const authScheme: 'Token' | 'Bearer' = config.authScheme === 'Bearer' ? 'Bearer' : 'Token';
+    const name = config.name?.trim() || new URL(rootUrl).hostname || 'HTTP Library';
+    const sourceId = makeGlobalSourceId('http', name);
+
+    const catalog = await fetchHttpLibraryCatalog({
+      url: rootUrl,
+      token,
+      authScheme,
+      sourceId,
+      sourceName: name,
+      scope: 'global',
+    });
+
+    const authBlob: StoredHttpAuthBlob = {
+      url: rootUrl,
+      ...(token ? { token } : {}),
+      authScheme,
+    };
+    await this.cache.putBlob(`${sourceId}::http-auth`, JSON.stringify(authBlob));
+
+    const source: LibrarySourceConfig = {
+      id: sourceId,
+      name,
+      kind: 'http',
+      format: 'http',
+      scope: 'global',
+      enabled: true,
+      location: rootUrl,
+      itemCount: catalog.entries.length,
+      updatedAt: new Date().toISOString(),
+      status: 'ready',
+      hasToken: Boolean(token),
+    };
+
+    await this.commitGlobalSource(source, catalog.entries, []);
+    this.recordImportSummary([source], [], []);
+    this.notify();
+    return cloneSourceConfig(source);
+  }
+
+  async syncHttpSource(id: string): Promise<LibrarySourceConfig | null> {
+    const idx = this.globalSources.findIndex((s) => s.id === id);
+    if (idx < 0) return null;
+
+    const current = this.globalSources[idx];
+    if (current.kind !== 'http') {
+      return null;
+    }
+
+    const rawAuth = await this.cache.getBlob<unknown>(`${id}::http-auth`);
+    const parsedAuth = parseStoredHttpAuth(rawAuth);
+    const url = parsedAuth?.url ?? current.location ?? '';
+
+    if (!url) {
+      const missing: LibrarySourceConfig = {
+        ...current,
+        status: 'needs_reconnect',
+        error: 'HTTP library URL is unavailable. Re-add the HTTP library source.',
+        updatedAt: new Date().toISOString(),
+      };
+      this.globalSources[idx] = missing;
+      await this.cache.putSource(missing);
+      this.notify();
+      return cloneSourceConfig(missing);
+    }
+
+    this.globalSources[idx] = {
+      ...current,
+      status: 'indexing',
+      error: undefined,
+    };
+    this.notify();
+
+    try {
+      const catalog = await fetchHttpLibraryCatalog({
+        url,
+        token: parsedAuth?.token,
+        authScheme: parsedAuth?.authScheme ?? 'Token',
+        sourceId: current.id,
+        sourceName: current.name,
+        scope: 'global',
+      });
+
+      const updated: LibrarySourceConfig = {
+        ...current,
+        location: catalog.rootUrl,
+        itemCount: catalog.entries.length,
+        status: current.enabled ? 'ready' : 'disabled',
+        error: undefined,
+        hasToken: Boolean(parsedAuth?.token) || current.hasToken,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.commitGlobalSource(updated, catalog.entries, []);
+      this.notify();
+      return cloneSourceConfig(updated);
+    } catch (err) {
+      const failed: LibrarySourceConfig = {
+        ...current,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        updatedAt: new Date().toISOString(),
+      };
+      const latestIdx = this.globalSources.findIndex((s) => s.id === id);
+      if (latestIdx >= 0) {
+        this.globalSources[latestIdx] = failed;
+      }
+      await this.cache.putSource(failed);
+      this.notify();
+      return cloneSourceConfig(failed);
+    }
   }
 
   // --------------------------------------------------------------------------
-  // Manage Global Sources (enable/disable, remove, reindex)
+  // Manage Global Sources (enable/disable, rename, remove, reindex)
   // --------------------------------------------------------------------------
+
+  async renameSource(id: string, nextName: string): Promise<void> {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+
+    const idx = this.globalSources.findIndex((s) => s.id === id);
+    if (idx < 0) return;
+
+    const current = this.globalSources[idx];
+    const isSymbolOrFootprintSource =
+      current.kind === 'kicad_sym' ||
+      current.kind === 'kicad_lib' ||
+      current.kind === 'kicad_pretty';
+
+    const existingEntries = this.globalEntriesBySource.get(id) ?? [];
+    const updatedEntries: IndexedLibraryEntry[] = [];
+    const updatedSexprs: Array<{ key: string; sourceId: string; sexpr: string }> = [];
+    let sexprsChanged = false;
+
+    for (const rawEntry of existingEntries) {
+      const entry = cloneEntry(rawEntry);
+      entry.sourceName = trimmed;
+      entry.libraryName = trimmed;
+      setSafeField(entry.fields, 'Library', trimmed);
+      entry.libId = `${trimmed}:${entry.name}`;
+
+      if (isSymbolOrFootprintSource && entry.itemKind !== 'part') {
+        const oldSexprKey = entry.sexprKey;
+        const sexprText =
+          (oldSexprKey ? this.globalSexprs.get(oldSexprKey) : undefined) ??
+          (oldSexprKey ? (await this.cache.getSexpr(oldSexprKey)) ?? undefined : undefined);
+
+        if (entry.itemKind === 'symbol') {
+          entry.symbolLibId = entry.libId;
+          const newSexprKey = buildLibrarySexprCacheKey(id, 'symbol', entry.libId);
+          entry.sexprKey = newSexprKey;
+          if (sexprText !== undefined) {
+            updatedSexprs.push({ key: newSexprKey, sourceId: id, sexpr: sexprText });
+            if (oldSexprKey !== newSexprKey) {
+              sexprsChanged = true;
+            }
+          }
+        } else if (entry.itemKind === 'footprint') {
+          entry.footprintLibId = entry.libId;
+          setSafeField(entry.fields, 'Footprint', entry.libId);
+          const newSexprKey = buildLibrarySexprCacheKey(id, 'footprint', entry.libId);
+          entry.sexprKey = newSexprKey;
+          if (sexprText !== undefined) {
+            updatedSexprs.push({ key: newSexprKey, sourceId: id, sexpr: sexprText });
+            if (oldSexprKey !== newSexprKey) {
+              sexprsChanged = true;
+            }
+          }
+        }
+      }
+
+      updatedEntries.push(entry);
+    }
+
+    const updatedSource: LibrarySourceConfig = {
+      ...current,
+      name: trimmed,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.globalSources[idx] = updatedSource;
+    this.globalEntriesBySource.set(id, updatedEntries.map(cloneEntry));
+
+    if (sexprsChanged) {
+      for (const key of Array.from(this.globalSexprs.keys())) {
+        if (key.startsWith(`${id}::`)) {
+          this.globalSexprs.delete(key);
+        }
+      }
+      for (const item of updatedSexprs) {
+        this.globalSexprs.set(item.key, item.sexpr);
+      }
+      await this.cache.deleteSexprsForSource(id);
+      await this.cache.putSexprs(updatedSexprs);
+    }
+
+    await Promise.all([
+      this.cache.replaceEntriesForSource(id, updatedEntries),
+      this.cache.putSource(updatedSource),
+    ]);
+    this.notify();
+  }
 
   async setSourceEnabled(id: string, enabled: boolean): Promise<void> {
     const idx = this.globalSources.findIndex((s) => s.id === id);
@@ -1447,13 +2248,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
 
     const prev = this.globalSources[idx];
     const entryCount = this.globalEntriesBySource.get(id)?.length ?? prev.itemCount ?? 0;
-    const nextStatus: LibrarySourceStatus = !enabled
-      ? 'disabled'
-      : prev.status === 'error'
-        ? 'error'
-        : prev.status === 'needs_reconnect' && entryCount === 0
-          ? 'needs_reconnect'
-          : 'ready';
+    const nextStatus = this.computeHydratedStatus(enabled, prev.status, entryCount);
 
     const updated: LibrarySourceConfig = {
       ...prev,
@@ -1482,6 +2277,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       this.cache.deleteEntriesForSource(id),
       this.cache.deleteSexprsForSource(id),
       this.cache.deleteHandle(id),
+      this.cache.deleteBlobsForSource(id),
       this.cache.deleteSource(id),
     ]);
     this.notify();
@@ -1492,8 +2288,19 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     if (idx < 0) return;
 
     const current = this.globalSources[idx];
-    const handle = await this.cache.getHandle(id);
-    if (!handle) {
+
+    if (current.kind === 'http') {
+      await this.syncHttpSource(id);
+      return;
+    }
+
+    if (current.kind === 'sqlite_dbl') {
+      await this.reindexSqliteSource(idx, current);
+      return;
+    }
+
+    const unwrapped = unwrapStoredHandle(await this.cache.getHandle(id));
+    if (!unwrapped) {
       const needsReconnect: LibrarySourceConfig = {
         ...current,
         status: 'needs_reconnect',
@@ -1506,23 +2313,9 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       return;
     }
 
-    if (typeof handle.queryPermission === 'function') {
-      let perm = await handle.queryPermission({ mode: 'read' });
-      if (perm !== 'granted' && typeof handle.requestPermission === 'function') {
-        perm = await handle.requestPermission({ mode: 'read' });
-      }
-      if (perm !== 'granted') {
-        const denied: LibrarySourceConfig = {
-          ...current,
-          status: 'needs_reconnect',
-          error: 'Read permission was denied for this library source.',
-          updatedAt: new Date().toISOString(),
-        };
-        this.globalSources[idx] = denied;
-        await this.cache.putSource(denied);
-        this.notify();
-        return;
-      }
+    const { handle, relPath } = unwrapped;
+    if (!(await this.ensureHandleReadPermission(idx, current, handle))) {
+      return;
     }
 
     this.globalSources[idx] = {
@@ -1534,16 +2327,36 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
 
     try {
       if (handle.kind === 'directory') {
-        const filesMap = await this.readDirectoryHandleFiles(handle);
-        const kind: LibrarySourceKind = /\.pretty$/i.test(handle.name) ? 'kicad_pretty' : current.kind;
-        await this.indexAndStoreGlobalFolder({
-          sourceId: current.id,
-          name: current.name,
-          kind,
-          location: current.location ?? handle.name,
-          files: filesMap,
-          enabled: current.enabled,
-        });
+        if (relPath) {
+          const target = await this.readRelPathFromDirectoryHandle(handle, relPath);
+          if (target.kind === 'file') {
+            await this.indexAndStoreSingleGlobalFile({
+              sourceId: current.id,
+              sourceName: current.name,
+              fileName: target.name,
+              location: current.location ?? `${handle.name}/${relPath}`,
+              bytes: target.bytes,
+              enabled: current.enabled,
+            });
+          } else {
+            await this.reindexPrettyDirectoryFiles(current, target.files);
+          }
+        } else {
+          const filesMap = await this.readDirectoryHandleFiles(handle);
+          if (current.kind === 'kicad_pretty') {
+            await this.reindexPrettyDirectoryFiles(current, filesMap);
+          } else {
+            const kind: LibrarySourceKind = /\.pretty$/i.test(handle.name) ? 'kicad_pretty' : current.kind;
+            await this.indexAndStoreGlobalFolder({
+              sourceId: current.id,
+              name: current.name,
+              kind,
+              location: current.location ?? handle.name,
+              files: filesMap,
+              enabled: current.enabled,
+            });
+          }
+        }
       } else {
         const file = await handle.getFile();
         const bytes = await readFileBytes(file);
@@ -1571,6 +2384,205 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     }
 
     this.notify();
+  }
+
+  private async ensureHandleReadPermission(
+    idx: number,
+    current: LibrarySourceConfig,
+    handle: StoredLibraryHandle,
+  ): Promise<boolean> {
+    if (typeof handle.queryPermission !== 'function') {
+      return true;
+    }
+    let perm = await handle.queryPermission({ mode: 'read' });
+    if (perm !== 'granted' && typeof handle.requestPermission === 'function') {
+      perm = await handle.requestPermission({ mode: 'read' });
+    }
+    if (perm !== 'granted') {
+      const denied: LibrarySourceConfig = {
+        ...current,
+        status: 'needs_reconnect',
+        error: 'Read permission was denied for this library source.',
+        updatedAt: new Date().toISOString(),
+      };
+      this.globalSources[idx] = denied;
+      await this.cache.putSource(denied);
+      this.notify();
+      return false;
+    }
+    return true;
+  }
+
+  private async reindexSqliteSource(idx: number, current: LibrarySourceConfig): Promise<void> {
+    const id = current.id;
+    const unwrapped = unwrapStoredHandle(await this.cache.getHandle(id));
+    let sqliteBytes: Uint8Array | null = null;
+    let dblText: string | null = null;
+
+    if (unwrapped) {
+      const { handle, relPath } = unwrapped;
+      const permitted = await this.ensureHandleReadPermission(idx, current, handle);
+      if (!permitted) {
+        return;
+      }
+
+      try {
+        if (handle.kind === 'directory' && relPath) {
+          const target = await this.readRelPathFromDirectoryHandle(handle, relPath);
+          if (target.kind === 'file') {
+            if (isDblFilename(target.name)) {
+              dblText = utf8Decoder.decode(target.bytes);
+              await this.cache.putBlob(`${id}::dbl`, dblText);
+              try {
+                const parsedDbl = parseKicadDblConfig(dblText);
+                if (parsedDbl.databaseFilename) {
+                  const sibRelPath = `${dirnameOf(relPath)}${parsedDbl.databaseFilename}`;
+                  const sibTarget = await this.readRelPathFromDirectoryHandle(handle, sibRelPath);
+                  if (sibTarget.kind === 'file') {
+                    sqliteBytes = sibTarget.bytes;
+                    await this.cache.putBlob(`${id}::sqlite`, sqliteBytes);
+                  }
+                }
+              } catch {
+                // Keep cached sqliteBytes fallback if sibling cannot be read from directory
+              }
+            } else if (isSqliteFilename(target.name)) {
+              sqliteBytes = target.bytes;
+              await this.cache.putBlob(`${id}::sqlite`, sqliteBytes);
+            }
+          }
+        } else if (handle.kind === 'file') {
+          const file = await handle.getFile();
+          const bytes = await readFileBytes(file);
+          if (isDblFilename(handle.name)) {
+            dblText = utf8Decoder.decode(bytes);
+            await this.cache.putBlob(`${id}::dbl`, dblText);
+          } else if (isSqliteFilename(handle.name)) {
+            sqliteBytes = bytes;
+            await this.cache.putBlob(`${id}::sqlite`, sqliteBytes);
+          }
+        }
+      } catch (err) {
+        const failed: LibrarySourceConfig = {
+          ...current,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          updatedAt: new Date().toISOString(),
+        };
+        this.globalSources[idx] = failed;
+        await this.cache.putSource(failed);
+        this.notify();
+        return;
+      }
+    }
+
+    if (!dblText) {
+      const cachedDbl = await this.cache.getBlob<unknown>(`${id}::dbl`);
+      if (typeof cachedDbl === 'string') {
+        dblText = cachedDbl;
+      }
+    }
+    if (!sqliteBytes) {
+      const cachedSq = await this.cache.getBlob<unknown>(`${id}::sqlite`);
+      if (cachedSq instanceof Uint8Array) {
+        sqliteBytes = cachedSq;
+      }
+    }
+
+    if (!sqliteBytes && !dblText) {
+      const needsReconnect: LibrarySourceConfig = {
+        ...current,
+        status: 'needs_reconnect',
+        error: 'Stored SQLite database or .kicad_dbl data is unavailable.',
+        updatedAt: new Date().toISOString(),
+      };
+      this.globalSources[idx] = needsReconnect;
+      await this.cache.putSource(needsReconnect);
+      this.notify();
+      return;
+    }
+
+    if (!sqliteBytes && dblText) {
+      const needsDb: LibrarySourceConfig = {
+        ...current,
+        status: current.enabled ? 'needs_db' : 'disabled',
+        itemCount: 0,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.commitGlobalSource(needsDb, [], []);
+      this.notify();
+      return;
+    }
+
+    try {
+      const entries = dblText
+        ? await queryKicadDblDatabase(sqliteBytes!, parseKicadDblConfig(dblText), {
+            sourceId: id,
+            sourceName: current.name,
+            scope: 'global',
+            path: current.location,
+          })
+        : await autoDiscoverSqliteDatabase(sqliteBytes!, {
+            sourceId: id,
+            sourceName: current.name,
+            scope: 'global',
+            path: current.location,
+          });
+
+      const updated: LibrarySourceConfig = {
+        ...current,
+        itemCount: entries.length,
+        status: current.enabled ? 'ready' : 'disabled',
+        error: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.commitGlobalSource(updated, entries, []);
+    } catch (err) {
+      const failed: LibrarySourceConfig = {
+        ...current,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        updatedAt: new Date().toISOString(),
+      };
+      this.globalSources[idx] = failed;
+      await this.cache.putSource(failed);
+    }
+
+    this.notify();
+  }
+
+  private async reindexPrettyDirectoryFiles(
+    current: LibrarySourceConfig,
+    filesMap: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> {
+    const entries: IndexedLibraryEntry[] = [];
+    const sexprs: Array<{ key: string; sourceId: string; sexpr: string }> = [];
+    const paths = Array.from(filesMap.keys()).sort((a, b) => a.localeCompare(b));
+
+    for (const p of paths) {
+      if (!isModFilename(p)) continue;
+      const bytes = filesMap.get(p);
+      if (!bytes) continue;
+      const indexed = indexModFileContent({
+        sourceId: current.id,
+        sourceName: current.name,
+        scope: 'global',
+        libraryName: current.name,
+        path: p,
+        text: utf8Decoder.decode(bytes),
+      });
+      entries.push(...indexed.entries);
+      sexprs.push(...indexed.sexprs);
+    }
+
+    const updated: LibrarySourceConfig = {
+      ...current,
+      itemCount: entries.length,
+      status: current.enabled ? 'ready' : 'disabled',
+      error: undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.commitGlobalSource(updated, entries, sexprs);
   }
 
   // --------------------------------------------------------------------------
@@ -1638,6 +2650,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
           return { sexpr: payload.symbolData, tier: 'standard' };
         }
       }
+      return null;
     }
 
     // Pass 2: bare "Item" fallback if unambiguous (matches.length === 1)
@@ -1724,6 +2737,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
           return { sexpr: payload.footprintData, tier: 'standard' };
         }
       }
+      return null;
     }
 
     // Pass 2: bare "Item" fallback if unambiguous (matches.length === 1)
@@ -1761,8 +2775,24 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
   }
 
   // --------------------------------------------------------------------------
-  // Internal Global Indexing & Handle Walking
+  // Internal Global Indexing, Folder Expansion & Handle Walking
   // --------------------------------------------------------------------------
+
+  private async iterateDirHandle(
+    handle: FsLibDirectoryHandleLike,
+  ): Promise<Array<[string, FsLibDirectoryHandleLike | FsLibFileHandleLike]>> {
+    const out: Array<[string, FsLibDirectoryHandleLike | FsLibFileHandleLike]> = [];
+    if (typeof handle.entries === 'function') {
+      for await (const pair of handle.entries()) {
+        out.push(pair);
+      }
+    } else if (typeof handle.values === 'function') {
+      for await (const child of handle.values()) {
+        out.push([child.name, child]);
+      }
+    }
+    return out;
+  }
 
   private async readDirectoryHandleFiles(
     rootHandle: FsLibDirectoryHandleLike,
@@ -1770,20 +2800,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     const files = new Map<string, Uint8Array>();
 
     const walk = async (handle: FsLibDirectoryHandleLike, prefix: string): Promise<void> => {
-      const iterEntries: AsyncIterable<[string, FsLibDirectoryHandleLike | FsLibFileHandleLike]> =
-        typeof handle.entries === 'function'
-          ? handle.entries()
-          : {
-              async *[Symbol.asyncIterator]() {
-                if (typeof handle.values === 'function') {
-                  for await (const child of handle.values()) {
-                    yield [child.name, child];
-                  }
-                }
-              },
-            };
-
-      for await (const [entryName, entry] of iterEntries) {
+      for (const [entryName, entry] of await this.iterateDirHandle(handle)) {
         if (shouldSkipPathSegment(entryName)) continue;
         const relPath = prefix ? `${prefix}/${entryName}` : entryName;
         if (entry.kind === 'directory') {
@@ -1798,6 +2815,657 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
 
     await walk(rootHandle, '');
     return files;
+  }
+
+  private async readRelPathFromDirectoryHandle(
+    rootHandle: FsLibDirectoryHandleLike,
+    relPath: string,
+  ): Promise<
+    | { kind: 'file'; name: string; bytes: Uint8Array }
+    | { kind: 'directory'; name: string; files: Map<string, Uint8Array> }
+  > {
+    const segments = relPath.split('/').filter(Boolean);
+    if (segments.length === 0) {
+      return {
+        kind: 'directory',
+        name: rootHandle.name,
+        files: await this.readDirectoryHandleFiles(rootHandle),
+      };
+    }
+
+    let curDir: FsLibDirectoryHandleLike = rootHandle;
+    for (let i = 0; i < segments.length; i += 1) {
+      const targetSeg = segments[i];
+      const children = await this.iterateDirHandle(curDir);
+      const found = children.find(([name]) => name === targetSeg)?.[1];
+      if (!found) {
+        throw new Error(`Library path "${relPath}" was not found inside folder "${rootHandle.name}".`);
+      }
+      if (i === segments.length - 1) {
+        if (found.kind === 'file') {
+          const file = await found.getFile();
+          return { kind: 'file', name: found.name, bytes: await readFileBytes(file) };
+        }
+        return {
+          kind: 'directory',
+          name: found.name,
+          files: await this.readDirectoryHandleFiles(found),
+        };
+      }
+      if (found.kind !== 'directory') {
+        throw new Error(`Expected directory at "${segments.slice(0, i + 1).join('/')}" in "${rootHandle.name}".`);
+      }
+      curDir = found;
+    }
+
+    throw new Error(`Library path "${relPath}" could not be resolved.`);
+  }
+
+  private matchesExistingGlobalSource(entry: KiCadLibTableEntry): boolean {
+    const normName = entry.name.trim().toLowerCase();
+    const normUriBase = basenameOf(entry.uri.replaceAll('\\', '/').trim()).toLowerCase();
+    for (const src of this.globalSources) {
+      if (src.name.trim().toLowerCase() === normName) {
+        return true;
+      }
+      if (normUriBase && src.location) {
+        const srcBase = basenameOf(src.location.replaceAll('\\', '/')).toLowerCase();
+        if (srcBase && srcBase === normUriBase) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private async indexAndStoreGlobalBatch(params: {
+    files: ReadonlyMap<string, Uint8Array>;
+    rootLabel?: string;
+    dirHandle?: FsLibDirectoryHandleLike;
+    fileHandles?: ReadonlyMap<string, FsLibFileHandleLike>;
+    overrideName?: string;
+  }): Promise<{
+    addedSources: LibrarySourceConfig[];
+    warnings: string[];
+    skippedFiles: string[];
+  }> {
+    const addedSources: LibrarySourceConfig[] = [];
+    const warnings: string[] = [];
+    const skippedFiles: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    const allPaths = Array.from(params.files.keys()).sort((a, b) => a.localeCompare(b));
+    const mappedSymNicknames = new Map<string, string>();
+    const mappedFpNicknames = new Map<string, string>();
+    const disabledSymPaths = new Set<string>();
+    const disabledFpDirs = new Set<string>();
+    const tableRows: Array<{
+      tableKind: 'sym' | 'fp';
+      row: KiCadLibTableEntry;
+      resolved: string | null;
+    }> = [];
+
+    const hasDirInBatch = (dirPath: string): boolean => {
+      const prefix = `${dirPath}/`;
+      return allPaths.some((p) => p === dirPath || p.startsWith(prefix));
+    };
+
+    for (const p of allPaths) {
+      const base = basenameOf(p).toLowerCase();
+      if (base !== 'sym-lib-table' && base !== 'fp-lib-table') continue;
+      const tableKind: 'sym' | 'fp' = base === 'sym-lib-table' ? 'sym' : 'fp';
+      const tableDir = dirnameOf(p);
+      const bytes = params.files.get(p);
+      if (!bytes) continue;
+
+      for (const row of parseKiCadLibTable(utf8Decoder.decode(bytes))) {
+        const resolved = resolveProjectUri(tableDir, row.uri, '');
+        tableRows.push({ tableKind, row, resolved });
+        if (!resolved) continue;
+        if (row.disabled) {
+          if (tableKind === 'sym') disabledSymPaths.add(resolved);
+          else disabledFpDirs.add(resolved);
+          continue;
+        }
+        if (tableKind === 'sym') {
+          mappedSymNicknames.set(resolved, row.name);
+        } else {
+          mappedFpNicknames.set(resolved, row.name);
+        }
+      }
+    }
+
+    const formatLoc = (relPath: string): string =>
+      params.rootLabel ? `${params.rootLabel}/${relPath}` : relPath;
+
+    const persistHandleForPath = async (
+      sourceId: string,
+      relPath: string,
+    ): Promise<void> => {
+      if (params.dirHandle) {
+        await this.cache.putHandle(
+          sourceId,
+          relPath ? { handle: params.dirHandle, relPath } : params.dirHandle,
+        );
+      } else {
+        const fh = params.fileHandles?.get(relPath);
+        if (fh) {
+          await this.cache.putHandle(sourceId, fh);
+        }
+      }
+    };
+
+    // 1. .kicad_sym and legacy .lib files -> individual sources
+    for (const p of allPaths) {
+      const isSym = isSymFilename(p);
+      const isLegacy = isLegacyLibFilename(p);
+      if (!isSym && !isLegacy) continue;
+
+      const bytes = params.files.get(p);
+      if (!bytes) continue;
+
+      const kind: LibrarySourceKind = isSym ? 'kicad_sym' : 'kicad_lib';
+      const format: LibrarySourceFormat = isSym ? 'kicad_sym' : 'kicad_lib';
+      const defaultName =
+        mappedSymNicknames.get(p) ??
+        stripExt(basenameOf(p), isSym ? /\.kicad_sym$/i : /\.lib$/i);
+      const sourceName = params.overrideName || defaultName;
+      const sourceId = makeGlobalSourceId(kind, sourceName);
+      const enabled = !disabledSymPaths.has(p);
+
+      const indexed = isSym
+        ? indexSymFileContent({
+            sourceId,
+            sourceName,
+            scope: 'global',
+            libraryName: sourceName,
+            path: p,
+            text: utf8Decoder.decode(bytes),
+          })
+        : indexLegacyLibFileContent({
+            sourceId,
+            sourceName,
+            scope: 'global',
+            libraryName: sourceName,
+            path: p,
+            text: utf8Decoder.decode(bytes),
+          });
+
+      const source: LibrarySourceConfig = {
+        id: sourceId,
+        name: sourceName,
+        kind,
+        format,
+        scope: 'global',
+        enabled,
+        location: formatLoc(p),
+        itemCount: indexed.entries.length,
+        updatedAt: nowIso,
+        status: enabled ? 'ready' : 'disabled',
+      };
+
+      await this.commitGlobalSource(source, indexed.entries, indexed.sexprs);
+      await persistHandleForPath(sourceId, p);
+      addedSources.push(source);
+    }
+
+    // 2. .pretty/*.kicad_mod -> one kicad_pretty source per .pretty directory; standalone .kicad_mod -> individual source
+    const fpGroups = new Map<string, string[]>();
+    const standaloneMods: string[] = [];
+    const rootIsPretty = Boolean(params.rootLabel && /\.pretty$/i.test(params.rootLabel));
+
+    for (const p of allPaths) {
+      if (!isModFilename(p)) continue;
+      const segments = p.split('/');
+      let prettyDir: string | null = null;
+      for (let i = segments.length - 2; i >= 0; i -= 1) {
+        if (/\.pretty$/i.test(segments[i])) {
+          prettyDir = segments.slice(0, i + 1).join('/');
+          break;
+        }
+      }
+      if (prettyDir !== null) {
+        let group = fpGroups.get(prettyDir);
+        if (!group) {
+          group = [];
+          fpGroups.set(prettyDir, group);
+        }
+        group.push(p);
+      } else if (rootIsPretty) {
+        let group = fpGroups.get('');
+        if (!group) {
+          group = [];
+          fpGroups.set('', group);
+        }
+        group.push(p);
+      } else {
+        standaloneMods.push(p);
+      }
+    }
+
+    for (const [prettyDir, modPaths] of fpGroups) {
+      const isRootPrettyGroup = prettyDir === '' && rootIsPretty;
+      const libName =
+        params.overrideName ||
+        (prettyDir ? mappedFpNicknames.get(prettyDir) : undefined) ||
+        stripExt(
+          isRootPrettyGroup ? params.rootLabel! : basenameOf(prettyDir),
+          /\.pretty$/i,
+        );
+      const sourceId = makeGlobalSourceId('kicad_pretty', libName);
+      const enabled = prettyDir ? !disabledFpDirs.has(prettyDir) : true;
+      const entries: IndexedLibraryEntry[] = [];
+      const sexprs: Array<{ key: string; sourceId: string; sexpr: string }> = [];
+
+      for (const modPath of modPaths) {
+        const bytes = params.files.get(modPath);
+        if (!bytes) continue;
+        const indexed = indexModFileContent({
+          sourceId,
+          sourceName: libName,
+          scope: 'global',
+          libraryName: libName,
+          path: modPath,
+          text: utf8Decoder.decode(bytes),
+        });
+        entries.push(...indexed.entries);
+        sexprs.push(...indexed.sexprs);
+      }
+
+      const source: LibrarySourceConfig = {
+        id: sourceId,
+        name: libName,
+        kind: 'kicad_pretty',
+        format: 'kicad_pretty',
+        scope: 'global',
+        enabled,
+        location: isRootPrettyGroup ? params.rootLabel! : formatLoc(prettyDir),
+        itemCount: entries.length,
+        updatedAt: nowIso,
+        status: enabled ? 'ready' : 'disabled',
+      };
+
+      await this.commitGlobalSource(source, entries, sexprs);
+      await persistHandleForPath(sourceId, prettyDir);
+      addedSources.push(source);
+    }
+
+    for (const modPath of standaloneMods) {
+      const bytes = params.files.get(modPath);
+      if (!bytes) continue;
+      const fpStem = stripExt(basenameOf(modPath), /\.kicad_mod$/i);
+      const sourceName = params.overrideName || fpStem;
+      const libName = params.overrideName || extractPrettyLibName(modPath, 'Local');
+      const sourceId = makeGlobalSourceId('kicad_pretty', sourceName);
+
+      const indexed = indexModFileContent({
+        sourceId,
+        sourceName,
+        scope: 'global',
+        libraryName: libName,
+        path: modPath,
+        text: utf8Decoder.decode(bytes),
+      });
+
+      const source: LibrarySourceConfig = {
+        id: sourceId,
+        name: sourceName,
+        kind: 'kicad_pretty',
+        format: 'kicad_mod',
+        scope: 'global',
+        enabled: true,
+        location: formatLoc(modPath),
+        itemCount: indexed.entries.length,
+        updatedAt: nowIso,
+        status: 'ready',
+      };
+
+      await this.commitGlobalSource(source, indexed.entries, indexed.sexprs);
+      await persistHandleForPath(sourceId, modPath);
+      addedSources.push(source);
+    }
+
+    // 3. .kicad_dbl + paired .sqlite/.db/.sqlite3, and unmatched SQLite databases
+    const dblPaths = allPaths.filter(isDblFilename);
+    const sqlitePaths = allPaths.filter(isSqliteFilename);
+    const matchedSqlitePaths = new Set<string>();
+
+    const pickMatchingSqlite = (
+      dblPath: string,
+      dblConfig: ParsedKicadDblConfig | null,
+    ): string | undefined => {
+      const dblDir = dirnameOf(dblPath);
+      const dblStem = stripExt(basenameOf(dblPath), /\.kicad_dbl$/i).toLowerCase();
+
+      if (dblConfig?.databaseFilename) {
+        const targetLower = dblConfig.databaseFilename.toLowerCase();
+        const sameDirExact = sqlitePaths.find(
+          (sq) =>
+            !matchedSqlitePaths.has(sq) &&
+            dirnameOf(sq) === dblDir &&
+            basenameOf(sq).toLowerCase() === targetLower,
+        );
+        if (sameDirExact) return sameDirExact;
+
+        const anyDirExact = sqlitePaths.find(
+          (sq) => !matchedSqlitePaths.has(sq) && basenameOf(sq).toLowerCase() === targetLower,
+        );
+        if (anyDirExact) return anyDirExact;
+      }
+
+      const sameStem = sqlitePaths.find(
+        (sq) =>
+          !matchedSqlitePaths.has(sq) &&
+          dirnameOf(sq) === dblDir &&
+          stripExt(basenameOf(sq), /\.(?:sqlite|db|sqlite3)$/i).toLowerCase() === dblStem,
+      );
+      if (sameStem) return sameStem;
+
+      if (dblPaths.length === 1 && sqlitePaths.length === 1 && !matchedSqlitePaths.has(sqlitePaths[0])) {
+        return sqlitePaths[0];
+      }
+
+      return undefined;
+    };
+
+    for (const dblPath of dblPaths) {
+      const bytes = params.files.get(dblPath);
+      if (!bytes) continue;
+      const dblText = utf8Decoder.decode(bytes);
+      const fileStem = stripExt(basenameOf(dblPath), /\.kicad_dbl$/i);
+
+      let dblConfig: ParsedKicadDblConfig | null = null;
+      let parseError: string | undefined;
+      try {
+        dblConfig = parseKicadDblConfig(dblText);
+      } catch (err) {
+        parseError = err instanceof Error ? err.message : String(err);
+      }
+
+      const sourceName =
+        params.overrideName ||
+        (dblConfig?.name && dblConfig.name !== 'Database Library' ? dblConfig.name : fileStem) ||
+        fileStem;
+      const sourceId = makeGlobalSourceId('sqlite_dbl', sourceName);
+
+      await this.cache.putBlob(`${sourceId}::dbl`, dblText);
+
+      if (parseError || !dblConfig) {
+        const failedSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_dbl',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(dblPath),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'error',
+          error: parseError ?? 'Failed to parse .kicad_dbl configuration.',
+        };
+        await this.commitGlobalSource(failedSource, [], []);
+        await persistHandleForPath(sourceId, dblPath);
+        addedSources.push(failedSource);
+        warnings.push(`${dblPath}: ${failedSource.error}`);
+        continue;
+      }
+
+      const matchedSqPath = pickMatchingSqlite(dblPath, dblConfig);
+      if (!matchedSqPath) {
+        const needsDbSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_dbl',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(dblPath),
+          ...(dblConfig.description ? { description: dblConfig.description } : {}),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'needs_db',
+          error: dblConfig.databaseFilename
+            ? `Attach SQLite database file "${dblConfig.databaseFilename}"`
+            : 'Attach SQLite database file (.sqlite, .db, .sqlite3)',
+        };
+        await this.commitGlobalSource(needsDbSource, [], []);
+        await persistHandleForPath(sourceId, dblPath);
+        addedSources.push(needsDbSource);
+        warnings.push(`${sourceName}: waiting for SQLite database attachment.`);
+        continue;
+      }
+
+      matchedSqlitePaths.add(matchedSqPath);
+      const sqBytes = params.files.get(matchedSqPath)!;
+      await this.cache.putBlob(`${sourceId}::sqlite`, sqBytes);
+
+      try {
+        const entries = await queryKicadDblDatabase(sqBytes, dblConfig, {
+          sourceId,
+          sourceName,
+          scope: 'global',
+          path: formatLoc(dblPath),
+        });
+        const readySource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_dbl',
+          scope: 'global',
+          enabled: true,
+          location: `${formatLoc(dblPath)} (${basenameOf(matchedSqPath)})`,
+          ...(dblConfig.description ? { description: dblConfig.description } : {}),
+          itemCount: entries.length,
+          updatedAt: nowIso,
+          status: 'ready',
+        };
+        await this.commitGlobalSource(readySource, entries, []);
+        await persistHandleForPath(sourceId, dblPath);
+        addedSources.push(readySource);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const failedSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_dbl',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(dblPath),
+          ...(dblConfig.description ? { description: dblConfig.description } : {}),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'error',
+          error: errMsg,
+        };
+        await this.commitGlobalSource(failedSource, [], []);
+        await persistHandleForPath(sourceId, dblPath);
+        addedSources.push(failedSource);
+        warnings.push(`${sourceName}: ${errMsg}`);
+      }
+    }
+
+    for (const sqPath of sqlitePaths) {
+      if (matchedSqlitePaths.has(sqPath)) continue;
+      const sqBytes = params.files.get(sqPath);
+      if (!sqBytes) continue;
+
+      const fileStem = stripExt(basenameOf(sqPath), /\.(?:sqlite|db|sqlite3)$/i);
+      const sourceName = params.overrideName || fileStem;
+      const sourceId = makeGlobalSourceId('sqlite_dbl', sourceName);
+
+      await this.cache.putBlob(`${sourceId}::sqlite`, sqBytes);
+
+      try {
+        const entries = await autoDiscoverSqliteDatabase(sqBytes, {
+          sourceId,
+          sourceName,
+          scope: 'global',
+          path: formatLoc(sqPath),
+        });
+        const source: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_auto',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(sqPath),
+          itemCount: entries.length,
+          updatedAt: nowIso,
+          status: 'ready',
+        };
+        await this.commitGlobalSource(source, entries, []);
+        await persistHandleForPath(sourceId, sqPath);
+        addedSources.push(source);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const failedSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'sqlite_auto',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(sqPath),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'error',
+          error: errMsg,
+        };
+        await this.commitGlobalSource(failedSource, [], []);
+        await persistHandleForPath(sourceId, sqPath);
+        addedSources.push(failedSource);
+        warnings.push(`${sourceName}: ${errMsg}`);
+      }
+    }
+
+    // 4. .kicad_httplib files
+    for (const httpPath of allPaths) {
+      if (!isHttplibFilename(httpPath)) continue;
+      const bytes = params.files.get(httpPath);
+      if (!bytes) continue;
+
+      const fileStem = stripExt(basenameOf(httpPath), /\.kicad_httplib$/i);
+      let cfg;
+      try {
+        cfg = parseKicadHttplibConfig(utf8Decoder.decode(bytes));
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const sourceId = makeGlobalSourceId('http', fileStem);
+        const failedSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: params.overrideName || fileStem,
+          kind: 'http',
+          format: 'httplib',
+          scope: 'global',
+          enabled: true,
+          location: formatLoc(httpPath),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'error',
+          error: errMsg,
+        };
+        await this.commitGlobalSource(failedSource, [], []);
+        addedSources.push(failedSource);
+        warnings.push(`${httpPath}: ${errMsg}`);
+        continue;
+      }
+
+      const sourceName = params.overrideName || cfg.name || fileStem;
+      const sourceId = makeGlobalSourceId('http', sourceName);
+      const authBlob: StoredHttpAuthBlob = {
+        url: cfg.rootUrl,
+        ...(cfg.token ? { token: cfg.token } : {}),
+        authScheme: cfg.authScheme,
+      };
+      await this.cache.putBlob(`${sourceId}::http-auth`, JSON.stringify(authBlob));
+
+      try {
+        const catalog = await fetchHttpLibraryCatalog({
+          url: cfg.rootUrl,
+          token: cfg.token,
+          authScheme: cfg.authScheme,
+          sourceId,
+          sourceName,
+          scope: 'global',
+          timeoutMs: cfg.timeoutMs,
+        });
+        const readySource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'http',
+          format: 'httplib',
+          scope: 'global',
+          enabled: true,
+          location: cfg.rootUrl,
+          ...(cfg.description ? { description: cfg.description } : {}),
+          itemCount: catalog.entries.length,
+          updatedAt: nowIso,
+          status: 'ready',
+          hasToken: Boolean(cfg.token),
+        };
+        await this.commitGlobalSource(readySource, catalog.entries, []);
+        addedSources.push(readySource);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const errSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'http',
+          format: 'httplib',
+          scope: 'global',
+          enabled: true,
+          location: cfg.rootUrl,
+          ...(cfg.description ? { description: cfg.description } : {}),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'error',
+          error: errMsg,
+          hasToken: Boolean(cfg.token),
+        };
+        await this.commitGlobalSource(errSource, [], []);
+        addedSources.push(errSource);
+        warnings.push(`${sourceName}: ${errMsg}`);
+      }
+    }
+
+    // 5. Unresolved entries from sym-lib-table / fp-lib-table
+    for (const item of tableRows) {
+      const resolvedInBatch =
+        item.resolved !== null &&
+        (item.tableKind === 'sym'
+          ? params.files.has(item.resolved)
+          : hasDirInBatch(item.resolved));
+
+      if (resolvedInBatch) continue;
+      if (this.matchesExistingGlobalSource(item.row)) continue;
+
+      const kind: LibrarySourceKind = item.tableKind === 'sym' ? 'kicad_sym' : 'kicad_pretty';
+      const format: LibrarySourceFormat =
+        item.tableKind === 'sym' ? 'sym_lib_table' : 'fp_lib_table';
+      const enabled = !item.row.disabled;
+      const sourceId = makeGlobalSourceId(kind, item.row.name);
+
+      const missingSource: LibrarySourceConfig = {
+        id: sourceId,
+        name: item.row.name,
+        kind,
+        format,
+        scope: 'global',
+        enabled,
+        location: item.row.uri,
+        ...(item.row.descr ? { description: item.row.descr } : {}),
+        itemCount: 0,
+        updatedAt: nowIso,
+        status: enabled ? 'missing_local' : 'disabled',
+      };
+      await this.commitGlobalSource(missingSource, [], []);
+      addedSources.push(missingSource);
+    }
+
+    return { addedSources, warnings, skippedFiles };
   }
 
   private async indexAndStoreGlobalFolder(params: {
@@ -1843,7 +3511,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       const bytes = params.files.get(p);
       if (!bytes) continue;
 
-      if (/\.kicad_sym$/i.test(p)) {
+      if (isSymFilename(p)) {
         if (disabledSymPaths.has(p)) continue;
         const libName = mappedSymNicknames.get(p) ?? stripExt(basenameOf(p), /\.kicad_sym$/i);
         const indexed = indexSymFileContent({
@@ -1856,7 +3524,20 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         });
         entries.push(...indexed.entries);
         sexprs.push(...indexed.sexprs);
-      } else if (/\.kicad_mod$/i.test(p)) {
+      } else if (isLegacyLibFilename(p)) {
+        if (disabledSymPaths.has(p)) continue;
+        const libName = mappedSymNicknames.get(p) ?? stripExt(basenameOf(p), /\.lib$/i);
+        const indexed = indexLegacyLibFileContent({
+          sourceId: params.sourceId,
+          sourceName: params.name,
+          scope: 'global',
+          libraryName: libName,
+          path: p,
+          text: utf8Decoder.decode(bytes),
+        });
+        entries.push(...indexed.entries);
+        sexprs.push(...indexed.sexprs);
+      } else if (isModFilename(p)) {
         const segments = p.split('/');
         let prettyDir: string | null = null;
         for (let i = segments.length - 2; i >= 0; i -= 1) {
@@ -1879,15 +3560,6 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         });
         entries.push(...indexed.entries);
         sexprs.push(...indexed.sexprs);
-      } else if (/\.kicad_dbl$/i.test(p)) {
-        const dblEntries = indexDblFileContent({
-          sourceId: params.sourceId,
-          sourceName: params.name,
-          scope: 'global',
-          path: p,
-          text: utf8Decoder.decode(bytes),
-        });
-        entries.push(...dblEntries);
       }
     }
 
@@ -1918,15 +3590,20 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     const text = utf8Decoder.decode(params.bytes);
     const enabled = params.enabled ?? true;
     let kind: LibrarySourceKind;
+    let format: LibrarySourceFormat;
     let entries: IndexedLibraryEntry[] = [];
     let sexprs: Array<{ key: string; sourceId: string; sexpr: string }> = [];
     let sourceId = params.sourceId;
     const sourceName = params.sourceName ?? params.fileName;
 
-    if (/\.kicad_sym$/i.test(params.fileName)) {
+    if (isSymFilename(params.fileName)) {
       kind = 'kicad_sym';
+      format = 'kicad_sym';
       sourceId = sourceId ?? makeGlobalSourceId(kind, params.fileName);
-      const libName = stripExt(basenameOf(params.fileName), /\.kicad_sym$/i);
+      const libName =
+        params.sourceName && !isSymFilename(params.sourceName)
+          ? params.sourceName
+          : stripExt(basenameOf(params.fileName), /\.kicad_sym$/i);
       const indexed = indexSymFileContent({
         sourceId,
         sourceName,
@@ -1937,8 +3614,27 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       });
       entries = indexed.entries;
       sexprs = indexed.sexprs;
-    } else if (/\.kicad_mod$/i.test(params.fileName)) {
+    } else if (isLegacyLibFilename(params.fileName)) {
+      kind = 'kicad_lib';
+      format = 'kicad_lib';
+      sourceId = sourceId ?? makeGlobalSourceId(kind, params.fileName);
+      const libName =
+        params.sourceName && !isLegacyLibFilename(params.sourceName)
+          ? params.sourceName
+          : stripExt(basenameOf(params.fileName), /\.lib$/i);
+      const indexed = indexLegacyLibFileContent({
+        sourceId,
+        sourceName,
+        scope: 'global',
+        libraryName: libName,
+        path: params.fileName,
+        text,
+      });
+      entries = indexed.entries;
+      sexprs = indexed.sexprs;
+    } else if (isModFilename(params.fileName)) {
       kind = 'kicad_pretty';
+      format = 'kicad_mod';
       sourceId = sourceId ?? makeGlobalSourceId(kind, params.fileName);
       const libName = extractPrettyLibName(params.location, 'Local');
       const indexed = indexModFileContent({
@@ -1951,16 +3647,6 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       });
       entries = indexed.entries;
       sexprs = indexed.sexprs;
-    } else if (/\.kicad_dbl$/i.test(params.fileName)) {
-      kind = 'sqlite_dbl';
-      sourceId = sourceId ?? makeGlobalSourceId(kind, params.fileName);
-      entries = indexDblFileContent({
-        sourceId,
-        sourceName,
-        scope: 'global',
-        path: params.fileName,
-        text,
-      });
     } else {
       return null;
     }
@@ -1969,6 +3655,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       id: sourceId,
       name: sourceName,
       kind,
+      format,
       scope: 'global',
       enabled,
       location: params.location,
@@ -2205,7 +3892,13 @@ export class BaseLibraryProvider implements LibraryProvider {
         throwIfAborted(signal);
       }
       if (symSexpr) {
-        symbolSvg = renderSymbolSvgPreview(symSexpr, undefined, record.name) ?? undefined;
+        const targetSymName =
+          record.itemKind === 'part' && symLibId
+            ? symLibId.includes(':')
+              ? symLibId.split(':').at(-1)
+              : symLibId
+            : record.name;
+        symbolSvg = renderSymbolSvgPreview(symSexpr, undefined, targetSymName) ?? undefined;
       }
     }
 

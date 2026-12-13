@@ -34,6 +34,7 @@ import {
 } from '@kicad-web-gui/providers';
 import {
   ActivityRail,
+  LibraryManagerDialog,
   LibraryPanel,
   MenuBar,
   PreferencesDialog,
@@ -605,7 +606,7 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       expect(container.querySelector('#popup [data-compact-group="file"]')).not.toBeNull();
       expect(container.querySelector('#popup [data-action="menu-back"]')).toBeNull();
 
-      // Drill back into Settings and invoke Manage Libraries… -> opens Preferences on Libraries tab
+      // Drill back into Settings and invoke Manage Libraries… -> opens standalone LibraryManagerDialog
       act(() => {
         (container.querySelector('#popup [data-compact-group="settings"]') as HTMLButtonElement).click();
       });
@@ -619,9 +620,25 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
         manageLibsBtn!.click();
       });
 
-      const libsTab = container.querySelector('[data-pref-tab="libraries"]') as HTMLButtonElement | null;
-      expect(libsTab).not.toBeNull();
-      expect(libsTab!.getAttribute('aria-selected')).toBe('true');
+      const libMgrDialog = container.querySelector('[data-dialog="library-manager"]') as HTMLElement | null;
+      expect(libMgrDialog).not.toBeNull();
+      expect(container.querySelector('[data-pref-tab="libraries"]')).toBeNull();
+
+      // Close Library Manager and open Preferences via ActivityRail gear -> switch Menu Bar Mode to 'classic'
+      act(() => {
+        const closeBtn = libMgrDialog!.querySelector('.dialog-head button.icon-button') as HTMLButtonElement;
+        closeBtn.click();
+      });
+      expect(container.querySelector('[data-dialog="library-manager"]')).toBeNull();
+
+      act(() => {
+        (container.querySelector('nav.rail button[data-action="preferences"]') as HTMLButtonElement).click();
+      });
+
+      const prefTabs = Array.from(container.querySelectorAll('[data-pref-tab]')).map((el) =>
+        el.getAttribute('data-pref-tab'),
+      );
+      expect(prefTabs).toEqual(['grid', 'editor', 'routing', 'profile']);
 
       // Switch to Editor & Input tab and switch Menu Bar Mode to 'classic'
       act(() => {
@@ -943,17 +960,34 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       const win = window as unknown as { showDirectoryPicker?: unknown };
       win.showDirectoryPicker = vi.fn(async () => dirHandle);
       const added = await registry.addFolderFromPicker();
-      expect(added).toHaveLength(1);
-      expect(added[0]!.kind).toBe('folder');
-      expect(added[0]!.status).toBe('ready');
+      // Folder expands into individual per-library sources (NOT one opaque 'folder' row)
+      expect(added).toHaveLength(4);
+      expect(added.map((s) => s.kind)).toEqual(
+        expect.arrayContaining(['kicad_sym', 'kicad_pretty', 'sqlite_dbl']),
+      );
+      expect(added.some((s) => s.kind === 'folder')).toBe(false);
+
+      const symSrc = added.find((s) => s.name === 'Device')!;
+      expect(symSrc.kind).toBe('kicad_sym');
+      expect(symSrc.status).toBe('ready');
+
+      const fpSrc1 = added.find((s) => s.name === 'Resistor_SMD')!;
+      expect(fpSrc1.kind).toBe('kicad_pretty');
+      expect(fpSrc1.status).toBe('ready');
+
+      const dblSrc = added.find((s) => s.kind === 'sqlite_dbl')!;
+      expect(dblSrc.name).toBe('PartsSQL');
+      expect(dblSrc.status).toBe('needs_db');
 
       const entries = registry.getIndexedEntries();
       // Disabled project library must not be indexed
       expect(entries.some((e) => e.name === 'HiddenSym')).toBe(false);
-      // .kicad_dbl metadata entries indexed with Stage 2D note
-      const dblEntries = entries.filter((e) => e.fields.Type === 'sqlite_dbl');
-      expect(dblEntries.map((e) => e.name)).toEqual(['Passives', 'ICs']);
-      expect(dblEntries[0]!.fields.Description).toContain('Stage 2D');
+      // .kicad_dbl without paired .sqlite waits in needs_db without fake Stage 2D entries
+      expect(entries.some((e) => e.sourceId === dblSrc.id)).toBe(false);
+
+      // Empty folder throws an actionable error listing supported formats
+      const emptyDir = makeDirectoryHandle('EmptyFolder', { 'README.md': 'hello' });
+      await expect(registry.addDirectoryHandle(emptyDir)).rejects.toThrow(/No supported library files/i);
 
       // Priority resolution: Project overrides Global for exact "Device:R" and unambiguous bare "R"
       const projSymRes = await registry.resolveSymbolSexprWithTier('Device:R');
@@ -999,10 +1033,18 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
         () => perm,
       );
 
+      const pickerMock = vi.fn(async (_opts?: { multiple?: boolean }) => [fileHandle]);
       const win = window as unknown as { showOpenFilePicker?: unknown };
-      win.showOpenFilePicker = vi.fn(async () => [fileHandle]);
+      win.showOpenFilePicker = pickerMock;
 
       const [added] = await registry1.addFilesFromPicker();
+      // Chromium-safe regression check: showOpenFilePicker MUST be called without `types`
+      expect(pickerMock).toHaveBeenCalledTimes(1);
+      expect(pickerMock).toHaveBeenCalledWith({ multiple: true });
+      const firstPickerArg = pickerMock.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+      expect(firstPickerArg).toBeDefined();
+      expect('types' in firstPickerArg!).toBe(false);
+
       expect(added).toBeDefined();
       expect(added!.kind).toBe('kicad_sym');
       expect(added!.itemCount).toBe(1);
@@ -1088,12 +1130,127 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       expect(payload.symbolData).toContain('(symbol "BaseOpAmp"');
       expect(payload.symbolData).toContain('(symbol "PrecisionOpAmp"');
     });
+
+    it('expands webkitRelativePath folder inputs into individual libraries and renames sources cleanly while preserving part external IDs', async () => {
+      const cache = new IndexedDbLibraryCache();
+      const registry = new BaseLibraryRegistry({ cache });
+
+      const legacyLib = [
+        'EESchema-LIBRARY Version 2.4',
+        '#encoding utf-8',
+        'DEF LegacyAmp U 0 40 Y Y 1 F N',
+        'F0 "U" 0 0 50 H V C CNN',
+        'F1 "LegacyAmp" 0 0 50 H V C CNN',
+        'DRAW',
+        'S -100 100 100 -100 0 1 10 N',
+        'ENDDRAW',
+        'ENDDEF',
+      ].join('\n');
+
+      const addedFromFolder = await registry.addFilesFromInput([
+        makeFakeFile('Analog.kicad_sym', SAMPLE_MULTI_SYM_KICAD10, 'MyPack/sym/Analog.kicad_sym'),
+        makeFakeFile('Legacy.lib', legacyLib, 'MyPack/legacy/Legacy.lib'),
+        makeFakeFile('R_0603_1608Metric.kicad_mod', SAMPLE_KICAD_MOD_SMD, 'MyPack/fp/SMD.pretty/R_0603_1608Metric.kicad_mod'),
+      ]);
+
+      expect(addedFromFolder).toHaveLength(3);
+      expect(addedFromFolder.map((s) => s.kind)).toEqual(
+        expect.arrayContaining(['kicad_sym', 'kicad_lib', 'kicad_pretty']),
+      );
+
+      // Rename symbol source -> updates libId, symbolLibId & resolution
+      const analogSrc = addedFromFolder.find((s) => s.kind === 'kicad_sym')!;
+      await registry.renameSource(analogSrc.id, 'CompanyAnalog');
+      expect(registry.getSources().find((s) => s.id === analogSrc.id)?.name).toBe('CompanyAnalog');
+      expect(await registry.resolveSymbolSexpr('CompanyAnalog:PrecisionOpAmp')).toContain('OPA2277');
+      expect(await registry.resolveSymbolSexpr('Analog:PrecisionOpAmp')).toBeNull();
+
+      // Rename HTTP part source -> updates nickname & libId, preserves external symbolLibId/footprintLibId
+      const origFetch = globalThis.fetch;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/v1/')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  parts: [
+                    {
+                      id: 'p1',
+                      name: 'RC0603FR-0710KL',
+                      symbolIdStr: 'Device:R',
+                      footprint: 'Resistor_SMD:R_0603_1608Metric',
+                      fields: { Value: { value: '10k', visible: true } },
+                    },
+                  ],
+                }),
+            } as Response;
+          }
+          return { ok: false, status: 404, text: async () => '' } as Response;
+        }),
+      );
+      try {
+        const httpSrc = await registry.addHttpSource({
+          name: 'OrigHttp',
+          url: 'https://parts.example.test',
+        });
+        await registry.renameSource(httpSrc.id, 'RenamedHttp');
+        const partEntry = registry
+          .getIndexedEntries()
+          .find((e) => e.sourceId === httpSrc.id)!;
+        expect(partEntry.sourceName).toBe('RenamedHttp');
+        expect(partEntry.libId).toBe('RenamedHttp:RC0603FR-0710KL');
+        expect(partEntry.symbolLibId).toBe('Device:R');
+        expect(partEntry.footprintLibId).toBe('Resistor_SMD:R_0603_1608Metric');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('registers a single kicad_pretty source when a Foo.pretty folder is selected directly via addDirectoryHandle or webkitRelativePath', async () => {
+      const modA = `(footprint "PinHeader_1x02" (layer "F.Cu") (attr through_hole) (pad "1" thru_hole rect (at 0 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask)))`;
+      const modB = `(footprint "PinHeader_1x04" (layer "F.Cu") (attr through_hole) (pad "1" thru_hole rect (at 0 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask)))`;
+
+      const regDir = new BaseLibraryRegistry({ cache: new IndexedDbLibraryCache() });
+      const prettyDirHandle = makeDirectoryHandle('Connectors.pretty', {
+        'PinHeader_1x02.kicad_mod': modA,
+        'PinHeader_1x04.kicad_mod': modB,
+      });
+      const dirAdded = await regDir.addDirectoryHandle(prettyDirHandle);
+      expect(dirAdded).toHaveLength(1);
+      expect(dirAdded[0]).toMatchObject({
+        name: 'Connectors',
+        kind: 'kicad_pretty',
+        format: 'kicad_pretty',
+        location: 'Connectors.pretty',
+        itemCount: 2,
+      });
+      expect(await regDir.resolveFootprintSexpr('Connectors:PinHeader_1x02')).toContain('PinHeader_1x02');
+      expect(await regDir.resolveFootprintSexpr('Connectors:PinHeader_1x04')).toContain('PinHeader_1x04');
+
+      const regInput = new BaseLibraryRegistry({ cache: new IndexedDbLibraryCache() });
+      const inputAdded = await regInput.addFilesFromInput([
+        makeFakeFile('PinHeader_1x02.kicad_mod', modA, 'Connectors.pretty/PinHeader_1x02.kicad_mod'),
+        makeFakeFile('PinHeader_1x04.kicad_mod', modB, 'Connectors.pretty/PinHeader_1x04.kicad_mod'),
+      ]);
+      expect(inputAdded).toHaveLength(1);
+      expect(inputAdded[0]).toMatchObject({
+        name: 'Connectors',
+        kind: 'kicad_pretty',
+        format: 'kicad_pretty',
+        location: 'Connectors.pretty',
+        itemCount: 2,
+      });
+    });
   });
 
   // ==========================================================================
-  // 6. Strict UI Separation: LibraryPanel vs PreferencesDialog
+  // 6. Strict UI Separation: LibraryPanel vs PreferencesDialog vs LibraryManagerDialog
   // ==========================================================================
-  describe('6. Strict UI Separation (LibraryPanel vs PreferencesDialog)', () => {
+  describe('6. Strict UI Separation (LibraryPanel, PreferencesDialog & LibraryManagerDialog)', () => {
     it('keeps LibraryPanel strictly focused on browsing/previewing/persisting UI settings with ⚙ trigger and zero source-management UI', async () => {
       const cache = new IndexedDbLibraryCache();
       const registry = new BaseLibraryRegistry({ cache });
@@ -1257,7 +1414,54 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       expect(useProfileStore.getState().profile.ui.library?.groupBy).toEqual(['Library', 'MPN']);
     });
 
-    it('renders PreferencesDialog(initialTab="libraries") with Project & Global sections and add/toggle/reindex/remove actions', async () => {
+    it('keeps PreferencesDialog strictly to 4 tabs (no libraries tab) and opens LibraryManagerDialog from LibraryPanel ⚙ and settings.manageLibraries', async () => {
+      const prefContainer = mountComponent(
+        React.createElement(PreferencesDialog, {
+          initialTab: 'libraries' as unknown as 'grid',
+          onClose: vi.fn(),
+        }),
+      );
+      const tabIds = Array.from(prefContainer.querySelectorAll('[data-pref-tab]')).map((el) =>
+        el.getAttribute('data-pref-tab'),
+      );
+      expect(tabIds).toEqual(['grid', 'editor', 'routing', 'profile']);
+      expect(prefContainer.querySelector('[data-pref-tab="libraries"]')).toBeNull();
+      expect(
+        prefContainer.querySelector('[data-pref-tab="grid"]')?.getAttribute('aria-selected'),
+      ).toBe('true');
+
+      const cmds = new CommandRegistry();
+      const shellContainer = mountComponent(
+        React.createElement(WorkbenchShell, { commandRegistry: cmds }),
+      );
+      await act(async () => {
+        await flushPromises();
+      });
+
+      await act(async () => {
+        await cmds.execute('settings.manageLibraries');
+        await flushPromises();
+      });
+      expect(shellContainer.querySelector('[data-dialog="library-manager"]')).not.toBeNull();
+
+      // Also verify LibraryPanel default handleManageLibraries opens { kind: 'library-manager' }
+      const setDialogSpy = vi.fn();
+      const mockCtx = createMockWorkbenchContext({
+        setDialog: setDialogSpy as unknown as React.Dispatch<React.SetStateAction<DialogState>>,
+      });
+      const libPanelContainer = mountComponent(
+        React.createElement(WorkbenchContext.Provider, { value: mockCtx }, React.createElement(LibraryPanel)),
+      );
+      await act(async () => {
+        await flushPromises();
+      });
+      act(() => {
+        (libPanelContainer.querySelector('button[data-action="manage-libraries"]') as HTMLButtonElement).click();
+      });
+      expect(setDialogSpy).toHaveBeenCalledWith({ kind: 'library-manager' });
+    });
+
+    it('renders standalone LibraryManagerDialog with scope tabs, filters, search, drawers, rename, drag & drop, summary banner, and empty state', async () => {
       const cache = new IndexedDbLibraryCache();
       const registry = new BaseLibraryRegistry({ cache });
       registry.syncProjectFiles(
@@ -1296,8 +1500,8 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
 
       const onClose = vi.fn();
       const container = mountComponent(
-        React.createElement(PreferencesDialog, {
-          initialTab: 'libraries',
+        React.createElement(LibraryManagerDialog, {
+          initialScope: 'global',
           onClose,
         }),
       );
@@ -1305,42 +1509,237 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
         await flushPromises();
       });
 
-      // Opens directly on Libraries tab
-      const libsTab = container.querySelector('[data-pref-tab="libraries"]') as HTMLButtonElement | null;
-      expect(libsTab).not.toBeNull();
-      expect(libsTab!.getAttribute('aria-selected')).toBe('true');
+      const dialogEl = container.querySelector('[data-dialog="library-manager"]') as HTMLElement | null;
+      expect(dialogEl).not.toBeNull();
 
-      // Project Libraries section shows auto-detected project source
-      const projectSection = container.querySelector('[data-lib-section="project"]') as HTMLElement | null;
-      expect(projectSection).not.toBeNull();
-      expect(projectSection!.textContent).toContain('proj_parts');
-      expect(projectSection!.textContent).toContain('SYM');
+      // Empty state rendered initially for Global tab
+      expect(dialogEl!.querySelector('.lib-mgr-empty')).not.toBeNull();
 
-      // Global Libraries section starts empty, supports + Add Library Folder & + Add Library Files
-      const globalSection = container.querySelector('[data-lib-section="global"]') as HTMLElement | null;
-      expect(globalSection).not.toBeNull();
+      // Project Libraries tab shows auto-detected project source
+      act(() => {
+        (dialogEl!.querySelector('[data-lib-scope-tab="project"]') as HTMLButtonElement).click();
+      });
+      expect(dialogEl!.textContent).toContain('proj_parts');
+      expect(dialogEl!.textContent).toContain('SYM');
+
+      // Switch back to Global tab -> add folder & add files
+      act(() => {
+        (dialogEl!.querySelector('[data-lib-scope-tab="global"]') as HTMLButtonElement).click();
+      });
 
       await act(async () => {
-        (globalSection!.querySelector('button[data-action="add-lib-folder"]') as HTMLButtonElement).click();
+        (dialogEl!.querySelector('button[data-action="add-lib-folder"]') as HTMLButtonElement).click();
         await flushPromises(6);
       });
-      expect(globalSection!.textContent).toContain('TeamLibs');
+      expect(dialogEl!.textContent).toContain('Team');
       expect(useProfileStore.getState().profile.libraries).toHaveLength(1);
 
+      // Import summary banner is visible and dismissible
+      const summaryBanner = dialogEl!.querySelector('.lib-mgr-summary') as HTMLElement | null;
+      expect(summaryBanner).not.toBeNull();
+      act(() => {
+        (summaryBanner!.querySelector('button[data-action="dismiss-summary"]') as HTMLButtonElement).click();
+      });
+      expect(dialogEl!.querySelector('.lib-mgr-summary')).toBeNull();
+
       await act(async () => {
-        (globalSection!.querySelector('button[data-action="add-lib-files"]') as HTMLButtonElement).click();
+        (dialogEl!.querySelector('button[data-action="add-lib-files"]') as HTMLButtonElement).click();
         await flushPromises(6);
       });
-      expect(globalSection!.textContent).toContain('Extra.kicad_sym');
+      expect(dialogEl!.textContent).toContain('Extra');
       expect(useProfileStore.getState().profile.libraries).toHaveLength(2);
 
-      // Enable/disable switch on TeamLibs updates registry & profile
-      const teamCard = Array.from(globalSection!.querySelectorAll('.pref-lib-card')).find((el) =>
-        el.textContent?.includes('TeamLibs'),
-      ) as HTMLElement;
-      const toggleSwitch = teamCard.querySelector('input[role="switch"]') as HTMLInputElement;
-      expect(toggleSwitch.checked).toBe(true);
+      // Inline + SQLite DB drawer opens & imports .kicad_dbl -> shows Attach .sqlite action
+      act(() => {
+        (dialogEl!.querySelector('button[data-action="add-lib-sqlite"]') as HTMLButtonElement).click();
+      });
+      const sqliteDrawer = dialogEl!.querySelector('[data-lib-drawer="sqlite"]') as HTMLFormElement | null;
+      expect(sqliteDrawer).not.toBeNull();
 
+      const sqliteInput = sqliteDrawer!.querySelector('input[data-lib-input="sqlite"]') as HTMLInputElement;
+      const dblOnlyFile = makeFakeFile(
+        'Parts.kicad_dbl',
+        JSON.stringify({
+          name: 'PartsSQL',
+          source: { connection_string: 'Driver=SQLite3;Database=parts.sqlite' },
+          libraries: [{ name: 'Resistors', table: 'resistors', key: 'id' }],
+        }),
+      );
+      await act(async () => {
+        Object.defineProperty(sqliteInput, 'files', { value: [dblOnlyFile], configurable: true });
+        sqliteInput.dispatchEvent(new Event('change', { bubbles: true }));
+        await flushPromises(4);
+      });
+      await act(async () => {
+        sqliteDrawer!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await flushPromises(6);
+      });
+      expect(dialogEl!.textContent).toContain('PartsSQL');
+      const attachBtn = dialogEl!.querySelector('button[data-action="attach-sqlite-db"]') as HTMLButtonElement | null;
+      expect(attachBtn).not.toBeNull();
+
+      // Clicking Attach .sqlite opens the SQLite drawer targeting PartsSQL
+      act(() => {
+        attachBtn!.click();
+      });
+      expect(dialogEl!.querySelector('[data-lib-drawer="sqlite"]')?.textContent).toContain('PartsSQL');
+
+      // Inline + HTTP drawer opens, loads .kicad_httplib & connects via mocked fetch
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/v1/')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  parts: [
+                    {
+                      id: 'h1',
+                      name: 'HTTP_RES_1K',
+                      symbolIdStr: 'Device:R',
+                      footprint: 'Resistor_SMD:R_0603_1608Metric',
+                    },
+                  ],
+                }),
+            } as Response;
+          }
+          return { ok: false, status: 404, text: async () => '' } as Response;
+        }),
+      );
+
+      act(() => {
+        (dialogEl!.querySelector('button[data-action="add-lib-http"]') as HTMLButtonElement).click();
+      });
+      const httpDrawer = dialogEl!.querySelector('[data-lib-drawer="http"]') as HTMLFormElement | null;
+      expect(httpDrawer).not.toBeNull();
+
+      const httplibInput = httpDrawer!.querySelector('input[data-lib-input="httplib"]') as HTMLInputElement;
+      const httplibFile = makeFakeFile(
+        'CloudLib.kicad_httplib',
+        JSON.stringify({
+          name: 'CloudParts',
+          source: { root_url: 'https://parts.example.org', token: 'secret-tok' },
+        }),
+      );
+      await act(async () => {
+        Object.defineProperty(httplibInput, 'files', { value: [httplibFile], configurable: true });
+        httplibInput.dispatchEvent(new Event('change', { bubbles: true }));
+        await flushPromises(4);
+      });
+      expect((httpDrawer!.querySelector('[data-http-field="nickname"]') as HTMLInputElement).value).toBe(
+        'CloudParts',
+      );
+
+      await act(async () => {
+        httpDrawer!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await flushPromises(6);
+      });
+      expect(dialogEl!.textContent).toContain('CloudParts');
+      expect(dialogEl!.textContent).toContain('Token saved');
+
+      // Format filter pills & search input
+      act(() => {
+        (dialogEl!.querySelector('[data-lib-format-filter="http"]') as HTMLButtonElement).click();
+      });
+      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.textContent).toContain('CloudParts');
+
+      act(() => {
+        (dialogEl!.querySelector('[data-lib-format-filter="sqlite"]') as HTMLButtonElement).click();
+      });
+      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.textContent).toContain('PartsSQL');
+
+      act(() => {
+        (dialogEl!.querySelector('[data-lib-format-filter="all"]') as HTMLButtonElement).click();
+      });
+      const searchInput = dialogEl!.querySelector('[data-lib-search="true"]') as HTMLInputElement;
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(searchInput, 'Extra');
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.textContent).toContain('Extra');
+
+      // Non-matching search shows emptyNoFilterMatches
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(searchInput, 'NonExistentQueryXYZ');
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(dialogEl!.querySelector('.lib-mgr-empty')).not.toBeNull();
+
+      // Clear search
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(searchInput, '');
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      // Drag & Drop onto .lib-mgr-root shows overlay & imports dropped file
+      const mgrRoot = dialogEl!.querySelector('.lib-mgr-root') as HTMLElement;
+      act(() => {
+        mgrRoot.dispatchEvent(new Event('dragenter', { bubbles: true, cancelable: true }));
+      });
+      expect(dialogEl!.querySelector('[data-lib-drop-overlay="true"]')).not.toBeNull();
+
+      const droppedSym = makeFakeFile(
+        'Dropped.kicad_sym',
+        '(kicad_symbol_lib (symbol "DropPart" (property "Reference" "U")))',
+      );
+      await act(async () => {
+        const dropEv = new Event('drop', { bubbles: true, cancelable: true });
+        Object.defineProperty(dropEv, 'dataTransfer', {
+          value: { files: [droppedSym], items: [], dropEffect: 'copy' },
+        });
+        mgrRoot.dispatchEvent(dropEv);
+        await flushPromises(6);
+      });
+      expect(dialogEl!.querySelector('[data-lib-drop-overlay="true"]')).toBeNull();
+      expect(dialogEl!.textContent).toContain('Dropped');
+
+      // Inline rename Escape cancels editing WITHOUT closing LibraryManagerDialog
+      const teamRow = Array.from(dialogEl!.querySelectorAll('tbody tr')).find((el) =>
+        el.textContent?.includes('Team'),
+      ) as HTMLElement;
+      act(() => {
+        (teamRow.querySelector('button[data-action="rename-lib-source"]') as HTMLButtonElement).click();
+      });
+      const cancelRenameInput = teamRow.querySelector('.lib-mgr-rename-inline input') as HTMLInputElement | null;
+      expect(cancelRenameInput).not.toBeNull();
+      act(() => {
+        cancelRenameInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(teamRow.querySelector('.lib-mgr-rename-inline')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Inline rename on Team row -> Enter commits rename
+      act(() => {
+        (teamRow.querySelector('button[data-action="rename-lib-source"]') as HTMLButtonElement).click();
+      });
+      const renameInput = teamRow.querySelector('.lib-mgr-rename-inline input') as HTMLInputElement;
+      act(() => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(renameInput, 'TeamRenamed');
+        renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        renameInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await act(async () => {
+        renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        await flushPromises(6);
+      });
+      expect(teamRow.textContent).toContain('TeamRenamed');
+
+      // Enable/disable switch on TeamRenamed updates registry & profile
+      const toggleSwitch = teamRow.querySelector('input[role="switch"]') as HTMLInputElement;
+      expect(toggleSwitch.checked).toBe(true);
       await act(async () => {
         toggleSwitch.click();
         await flushPromises(6);
@@ -1348,31 +1747,37 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       expect(
         useProfileStore
           .getState()
-          .profile.libraries.find((s) => s.name === 'TeamLibs')?.enabled,
+          .profile.libraries.find((s) => s.name === 'TeamRenamed')?.enabled,
       ).toBe(false);
-      expect(await registry.resolveSymbolSexpr('Team:TeamChipV1')).toBeNull();
+      expect(await registry.resolveSymbolSexpr('TeamRenamed:TeamChipV1')).toBeNull();
 
       // Re-enable and Re-index with updated handle content
       await act(async () => {
-        (teamCard.querySelector('input[role="switch"]') as HTMLInputElement).click();
+        (teamRow.querySelector('input[role="switch"]') as HTMLInputElement).click();
         await flushPromises(6);
       });
       folderVersion = 2;
       await act(async () => {
-        (teamCard.querySelector('button[data-action="reindex-lib-source"]') as HTMLButtonElement).click();
+        (teamRow.querySelector('button[data-action="reindex-lib-source"]') as HTMLButtonElement).click();
         await flushPromises(6);
       });
-      expect(await registry.resolveSymbolSexpr('Team:TeamChipV2')).toContain('TeamChipV2');
+      expect(await registry.resolveSymbolSexpr('TeamRenamed:TeamChipV2')).toContain('TeamChipV2');
 
-      // Remove TeamLibs source
+      // Remove TeamRenamed source
       await act(async () => {
-        (teamCard.querySelector('button[data-action="remove-lib-source"]') as HTMLButtonElement).click();
+        (teamRow.querySelector('button[data-action="remove-lib-source"]') as HTMLButtonElement).click();
         await flushPromises(6);
       });
       expect(
-        useProfileStore.getState().profile.libraries.some((s) => s.name === 'TeamLibs'),
+        useProfileStore.getState().profile.libraries.some((s) => s.name === 'TeamRenamed'),
       ).toBe(false);
-      expect(await registry.resolveSymbolSexpr('Team:TeamChipV2')).toBeNull();
+      expect(await registry.resolveSymbolSexpr('TeamRenamed:TeamChipV2')).toBeNull();
+
+      // Close button triggers onClose
+      act(() => {
+        (dialogEl!.querySelector('.lib-mgr-footer button') as HTMLButtonElement).click();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
 });

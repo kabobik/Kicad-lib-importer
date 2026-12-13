@@ -6,6 +6,7 @@ import type {
   GridStyle,
   LibraryScopeFilter,
   LibrarySourceConfig,
+  LibrarySourceFormat,
   LibrarySourceKind,
   LibrarySourceScope,
   LibrarySourceStatus,
@@ -33,15 +34,32 @@ const VALID_ROUTING_MODES = new Set<RoutingMode>(['highlight', 'shove', 'walkaro
 const VALID_MAGNETIC_OPTIONS = new Set<MagneticOption>(['off', 'routing', 'always']);
 const VALID_LIBRARY_SOURCE_KINDS = new Set<LibrarySourceKind>([
   'kicad_sym',
+  'kicad_lib',
   'kicad_pretty',
   'folder',
   'sqlite_dbl',
   'http',
 ]);
+const VALID_LIBRARY_SOURCE_FORMATS = new Set<LibrarySourceFormat>([
+  'kicad_sym',
+  'kicad_lib',
+  'kicad_sch_embedded',
+  'kicad_pretty',
+  'kicad_mod',
+  'sqlite_dbl',
+  'sqlite_auto',
+  'http',
+  'httplib',
+  'sym_lib_table',
+  'fp_lib_table',
+  'folder',
+]);
 const VALID_LIBRARY_SOURCE_SCOPES = new Set<LibrarySourceScope>(['project', 'global']);
 const VALID_LIBRARY_SOURCE_STATUSES = new Set<LibrarySourceStatus>([
   'ready',
   'needs_reconnect',
+  'needs_db',
+  'missing_local',
   'indexing',
   'error',
   'disabled',
@@ -295,8 +313,17 @@ function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
       scope,
       enabled,
     };
+    if (
+      typeof entry.format === 'string' &&
+      VALID_LIBRARY_SOURCE_FORMATS.has(entry.format as LibrarySourceFormat)
+    ) {
+      normalized.format = entry.format as LibrarySourceFormat;
+    }
     if (typeof entry.location === 'string' && entry.location.length > 0) {
       normalized.location = entry.location;
+    }
+    if (typeof entry.description === 'string' && entry.description.trim().length > 0) {
+      normalized.description = entry.description.trim();
     }
     if (
       typeof entry.itemCount === 'number' &&
@@ -319,6 +346,12 @@ function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
     }
     if (typeof entry.readonly === 'boolean') {
       normalized.readonly = entry.readonly;
+    }
+    if (typeof entry.hasToken === 'boolean') {
+      normalized.hasToken = entry.hasToken;
+    }
+    if (typeof entry.embedded === 'boolean') {
+      normalized.embedded = entry.embedded;
     }
     out.push(normalized);
   }

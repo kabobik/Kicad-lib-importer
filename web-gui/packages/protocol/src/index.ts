@@ -387,9 +387,38 @@ export interface ProjectArchiveExporter {
 
 export type EngineFactory = (kind: EditorKind) => EngineAdapter;
 
-export type LibrarySourceKind = 'kicad_sym' | 'kicad_pretty' | 'folder' | 'sqlite_dbl' | 'http';
+export type LibrarySourceKind =
+  | 'kicad_sym'
+  | 'kicad_lib'
+  | 'kicad_pretty'
+  | 'folder'
+  | 'sqlite_dbl'
+  | 'http';
+
+export type LibrarySourceFormat =
+  | 'kicad_sym'
+  | 'kicad_lib'
+  | 'kicad_sch_embedded'
+  | 'kicad_pretty'
+  | 'kicad_mod'
+  | 'sqlite_dbl'
+  | 'sqlite_auto'
+  | 'http'
+  | 'httplib'
+  | 'sym_lib_table'
+  | 'fp_lib_table'
+  | 'folder';
+
 export type LibrarySourceScope = 'project' | 'global';
-export type LibrarySourceStatus = 'ready' | 'needs_reconnect' | 'indexing' | 'error' | 'disabled';
+
+export type LibrarySourceStatus =
+  | 'ready'
+  | 'needs_reconnect'
+  | 'needs_db'
+  | 'missing_local'
+  | 'indexing'
+  | 'error'
+  | 'disabled';
 
 export interface LibrarySourceConfig {
   id: string;
@@ -397,12 +426,33 @@ export interface LibrarySourceConfig {
   kind: LibrarySourceKind;
   scope: LibrarySourceScope;
   enabled: boolean;
+  format?: LibrarySourceFormat;
   location?: string;
+  description?: string;
   itemCount?: number;
   updatedAt?: string;
   status?: LibrarySourceStatus;
   error?: string;
   readonly?: boolean;
+  hasToken?: boolean;
+  embedded?: boolean;
+}
+
+export interface LibraryImportSummary {
+  addedSources: LibrarySourceConfig[];
+  totalSources: number;
+  totalItems: number;
+  countsByKind: Partial<Record<LibrarySourceKind, number>>;
+  warnings: string[];
+  skippedFiles: string[];
+  timestamp: string;
+}
+
+export interface LibraryHttpSourceInput {
+  name?: string;
+  url: string;
+  token?: string;
+  authScheme?: 'Token' | 'Bearer';
 }
 
 export interface BaseLibraryResolver {
@@ -422,9 +472,23 @@ export interface LibraryManagerService {
   addFolderFromPicker?(): Promise<LibrarySourceConfig[]>;
   addFilesFromPicker?(): Promise<LibrarySourceConfig[]>;
   addFilesFromInput?(files: FileList | File[]): Promise<LibrarySourceConfig[]>;
+  addDirectoryHandle?(dirHandle: unknown): Promise<LibrarySourceConfig[]>;
+  addSqliteFromInput?(
+    files: FileList | File[],
+    options?: { nickname?: string; attachToSourceId?: string },
+  ): Promise<LibrarySourceConfig[]>;
+  attachSqliteToSource?(
+    sourceId: string,
+    files: FileList | File[],
+  ): Promise<LibrarySourceConfig | null>;
+  addHttpSource?(config: LibraryHttpSourceInput): Promise<LibrarySourceConfig>;
+  syncHttpSource?(id: string): Promise<LibrarySourceConfig | null>;
+  renameSource?(id: string, nextName: string): Promise<void>;
   setSourceEnabled(id: string, enabled: boolean): Promise<void>;
   removeSource(id: string): Promise<void>;
   reindexSource(id: string): Promise<void>;
+  getLastImportSummary?(): LibraryImportSummary | null;
+  clearLastImportSummary?(): void;
 }
 
 export interface WorkspaceServices {

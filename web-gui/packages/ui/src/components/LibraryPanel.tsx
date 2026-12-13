@@ -527,7 +527,7 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
     if (onOpenLibraryManager) {
       onOpenLibraryManager();
     } else {
-      setDialog({ kind: 'preferences', initialTab: 'libraries' });
+      setDialog({ kind: 'library-manager' });
     }
   };
 

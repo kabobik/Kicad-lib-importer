@@ -349,6 +349,72 @@ function parseTopLevelSymbolBlock(rawBlock: string, name: string): ExtractedSymb
   return { name, rawBlock, extendsName, properties };
 }
 
+function finalizeExtractedSymbolBlocks(extracted: ExtractedSymbolBlock[]): ParsedKiCadSymbol[] {
+  const blocksByName = new Map<string, ExtractedSymbolBlock>();
+  for (const blk of extracted) {
+    if (!blocksByName.has(blk.name)) {
+      blocksByName.set(blk.name, blk);
+    }
+  }
+
+  const resolveParentBlock = (cur: ExtractedSymbolBlock): ExtractedSymbolBlock | undefined => {
+    if (!cur.extendsName) return undefined;
+    const direct = blocksByName.get(cur.extendsName);
+    if (direct) return direct;
+    const colonIdx = cur.name.indexOf(':');
+    if (colonIdx > 0 && !cur.extendsName.includes(':')) {
+      const qualified = `${cur.name.slice(0, colonIdx + 1)}${cur.extendsName}`;
+      return blocksByName.get(qualified);
+    }
+    return undefined;
+  };
+
+  return extracted.map((symBlock) => {
+    const ordered: ExtractedSymbolBlock[] = [];
+    const visited = new Set<string>();
+    const collectAncestors = (cur: ExtractedSymbolBlock) => {
+      if (visited.has(cur.name)) return;
+      visited.add(cur.name);
+      const parent = resolveParentBlock(cur);
+      if (parent) {
+        collectAncestors(parent);
+      }
+      ordered.push(cur);
+    };
+    collectAncestors(symBlock);
+
+    const properties: Record<string, string> = {};
+    for (const blk of ordered) {
+      for (const [k, v] of blk.properties) {
+        setSafeProp(properties, k, v);
+      }
+    }
+
+    const rawRef = (properties.Reference ?? '').trim();
+    const refPrefix = rawRef.replace(/\?+$/, '') || 'U';
+    const wrappedLibSexpr = [
+      '(kicad_symbol_lib',
+      '\t(version 20251024)',
+      '\t(generator "kicad_web_gui")',
+      '\t(generator_version "10.0")',
+      ...ordered.map((b) => `\t${b.rawBlock}`),
+      ')',
+    ].join('\n');
+
+    const result: ParsedKiCadSymbol = {
+      name: symBlock.name,
+      refPrefix,
+      properties,
+      rawBlock: symBlock.rawBlock,
+      wrappedLibSexpr,
+    };
+    if (symBlock.extendsName) {
+      result.extendsName = symBlock.extendsName;
+    }
+    return result;
+  });
+}
+
 export function parseKiCadSymLibrary(text: string): ParsedKiCadSymbol[] {
   if (typeof text !== 'string' || !text.trim()) {
     return [];
@@ -395,59 +461,655 @@ export function parseKiCadSymLibrary(text: string): ParsedKiCadSymbol[] {
     return [];
   }
 
-  const blocksByName = new Map<string, ExtractedSymbolBlock>();
-  for (const blk of extracted) {
-    if (!blocksByName.has(blk.name)) {
-      blocksByName.set(blk.name, blk);
+  return finalizeExtractedSymbolBlocks(extracted);
+}
+
+// ============================================================================
+// 1b. KiCad Legacy Symbol Library Parser (.lib, EESchema-LIBRARY v2.x)
+// ============================================================================
+
+const MIL_TO_MM = 0.0254;
+
+function escapeSexprString(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
+function tokenizeLegacyLibLine(line: string): string[] {
+  const tokens: string[] = [];
+  let i = 0;
+  const len = line.length;
+  while (i < len) {
+    while (i < len && (line[i] === ' ' || line[i] === '\t')) {
+      i += 1;
+    }
+    if (i >= len) break;
+    if (line[i] === '"') {
+      i += 1;
+      let val = '';
+      while (i < len) {
+        const c = line[i];
+        if (c === '\\' && i + 1 < len && (line[i + 1] === '"' || line[i + 1] === '\\')) {
+          val += line[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          i += 1;
+          break;
+        }
+        val += c;
+        i += 1;
+      }
+      tokens.push(val);
+    } else {
+      const start = i;
+      while (i < len && line[i] !== ' ' && line[i] !== '\t') {
+        i += 1;
+      }
+      tokens.push(line.slice(start, i));
     }
   }
+  return tokens;
+}
 
-  return extracted.map((symBlock) => {
-    const ordered: ExtractedSymbolBlock[] = [];
-    const visited = new Set<string>();
-    const collectAncestors = (cur: ExtractedSymbolBlock) => {
-      if (visited.has(cur.name)) return;
-      visited.add(cur.name);
-      if (cur.extendsName) {
-        const parent = blocksByName.get(cur.extendsName);
-        if (parent) {
-          collectAncestors(parent);
-        }
-      }
-      ordered.push(cur);
-    };
-    collectAncestors(symBlock);
+function legacyFillToSexpr(fillFlag: string | undefined): 'none' | 'outline' | 'background' {
+  if (fillFlag === 'F') return 'outline';
+  if (fillFlag === 'f') return 'background';
+  return 'none';
+}
 
-    const properties: Record<string, string> = {};
-    for (const blk of ordered) {
-      for (const [k, v] of blk.properties) {
-        setSafeProp(properties, k, v);
-      }
+function legacyPinOrientToAngle(orient: string | undefined): number {
+  switch ((orient ?? 'R').toUpperCase()) {
+    case 'U':
+      return 90;
+    case 'D':
+      return 270;
+    case 'L':
+      return 180;
+    case 'R':
+    default:
+      return 0;
+  }
+}
+
+function legacyPinElectricalType(code: string | undefined): string {
+  switch (code) {
+    case 'I':
+      return 'input';
+    case 'O':
+      return 'output';
+    case 'B':
+      return 'bidirectional';
+    case 'T':
+      return 'tri_state';
+    case 'P':
+      return 'passive';
+    case 'U':
+      return 'unspecified';
+    case 'W':
+      return 'power_in';
+    case 'w':
+      return 'power_out';
+    case 'C':
+      return 'open_collector';
+    case 'E':
+      return 'open_emitter';
+    case 'N':
+      return 'no_connect';
+    case 'F':
+      return 'free';
+    default:
+      return 'unspecified';
+  }
+}
+
+function legacyPinShape(rawShape: string | undefined): { hidden: boolean; style: string } {
+  if (!rawShape) {
+    return { hidden: false, style: 'line' };
+  }
+  const hidden = rawShape.startsWith('N');
+  const rest = hidden ? rawShape.slice(1) : rawShape;
+  let style = 'line';
+  if (rest === 'IC' || rest === 'CI') style = 'inverted_clock';
+  else if (rest === 'I') style = 'inverted';
+  else if (rest === 'C') style = 'clock';
+  else if (rest === 'CL') style = 'clock_low';
+  else if (rest === 'L') style = 'input_low';
+  else if (rest === 'V') style = 'output_low';
+  else if (rest === 'F') style = 'edge_clock_high';
+  else if (rest === 'X') style = 'non_logic';
+  return { hidden, style };
+}
+
+interface LegacyFieldSpec {
+  key: string;
+  value: string;
+  xMm: number;
+  yMm: number;
+  sizeMm: number;
+  angle: number;
+  hidden: boolean;
+}
+
+interface LegacySymbolBuilder {
+  name: string;
+  defRef: string;
+  textOffsetMm: number;
+  hidePinNumbers: boolean;
+  hidePinNames: boolean;
+  fields: LegacyFieldSpec[];
+  properties: Record<string, string>;
+  fpFilters: string[];
+  aliases: string[];
+  unitPrimitives: Map<string, string[]>;
+}
+
+function addUnitPrimitive(builder: LegacySymbolBuilder, unit: number, dmg: number, sexpr: string): void {
+  const safeUnit = Number.isFinite(unit) && unit >= 0 ? Math.floor(unit) : 0;
+  const safeDmg = Number.isFinite(dmg) && dmg > 0 ? Math.floor(dmg) : 1;
+  const key = `${safeUnit}_${safeDmg}`;
+  let bucket = builder.unitPrimitives.get(key);
+  if (!bucket) {
+    bucket = [];
+    builder.unitPrimitives.set(key, bucket);
+  }
+  bucket.push(sexpr);
+}
+
+function buildLegacyBaseRawBlock(builder: LegacySymbolBuilder): string {
+  const lines: string[] = [`(symbol "${escapeSexprString(builder.name)}"`];
+
+  if (builder.hidePinNumbers) {
+    lines.push('\t\t(pin_numbers hide)');
+  }
+  if (builder.hidePinNames) {
+    lines.push(`\t\t(pin_names (offset ${fmt(builder.textOffsetMm)}) hide)`);
+  } else if (builder.textOffsetMm > 0) {
+    lines.push(`\t\t(pin_names (offset ${fmt(builder.textOffsetMm)}))`);
+  }
+
+  const emittedKeys = new Set<string>();
+  for (const fld of builder.fields) {
+    emittedKeys.add(fld.key);
+    const hideStr = fld.hidden ? ' hide' : '';
+    lines.push(
+      `\t\t(property "${escapeSexprString(fld.key)}" "${escapeSexprString(fld.value)}" (at ${fmt(fld.xMm)} ${fmt(fld.yMm)} ${fld.angle}) (effects (font (size ${fmt(fld.sizeMm)} ${fmt(fld.sizeMm)}))${hideStr}))`,
+    );
+  }
+  if (!emittedKeys.has('Reference')) {
+    lines.push(
+      `\t\t(property "Reference" "${escapeSexprString(builder.defRef)}" (at 0 0 0) (effects (font (size 1.27 1.27))))`,
+    );
+  }
+  if (!emittedKeys.has('Value')) {
+    lines.push(
+      `\t\t(property "Value" "${escapeSexprString(builder.name)}" (at 0 0 0) (effects (font (size 1.27 1.27))))`,
+    );
+  }
+  if (builder.properties.ki_fp_filters !== undefined && !emittedKeys.has('ki_fp_filters')) {
+    lines.push(
+      `\t\t(property "ki_fp_filters" "${escapeSexprString(builder.properties.ki_fp_filters)}" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))`,
+    );
+  }
+
+  const sortedKeys = [...builder.unitPrimitives.keys()].sort((a, b) => {
+    const [au, ad] = a.split('_').map(Number);
+    const [bu, bd] = b.split('_').map(Number);
+    return au !== bu ? au - bu : ad - bd;
+  });
+
+  for (const unitKey of sortedKeys) {
+    const prims = builder.unitPrimitives.get(unitKey);
+    if (!prims || prims.length === 0) continue;
+    lines.push(`\t\t(symbol "${escapeSexprString(`${builder.name}_${unitKey}`)}"`);
+    for (const prim of prims) {
+      lines.push(`\t\t\t${prim}`);
     }
+    lines.push('\t\t)');
+  }
 
-    const rawRef = (properties.Reference ?? '').trim();
-    const refPrefix = rawRef.replace(/\?+$/, '') || 'U';
-    const wrappedLibSexpr = [
+  lines.push('\t)');
+  return lines.join('\n');
+}
+
+function buildLegacyAliasRawBlock(
+  aliasName: string,
+  baseName: string,
+  refPrefix: string,
+  baseProperties: Record<string, string>,
+): string {
+  const lines: string[] = [
+    `(symbol "${escapeSexprString(aliasName)}"`,
+    `\t\t(extends "${escapeSexprString(baseName)}")`,
+    `\t\t(property "Reference" "${escapeSexprString(refPrefix)}" (at 0 0 0) (effects (font (size 1.27 1.27))))`,
+    `\t\t(property "Value" "${escapeSexprString(aliasName)}" (at 0 0 0) (effects (font (size 1.27 1.27))))`,
+  ];
+
+  for (const [k, v] of Object.entries(baseProperties)) {
+    if (k === 'Reference' || k === 'Value') continue;
+    lines.push(
+      `\t\t(property "${escapeSexprString(k)}" "${escapeSexprString(v)}" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))`,
+    );
+  }
+
+  lines.push('\t)');
+  return lines.join('\n');
+}
+
+function finalizeLegacySymbol(builder: LegacySymbolBuilder): ParsedKiCadSymbol[] {
+  if (builder.fpFilters.length > 0) {
+    setSafeProp(builder.properties, 'ki_fp_filters', builder.fpFilters.join(' '));
+  }
+  if (builder.properties.Reference === undefined) {
+    setSafeProp(builder.properties, 'Reference', builder.defRef);
+  }
+  if (builder.properties.Value === undefined) {
+    setSafeProp(builder.properties, 'Value', builder.name);
+  }
+
+  const rawRef = (builder.properties.Reference ?? builder.defRef).trim();
+  const refPrefix = rawRef.replace(/\?+$/, '') || 'U';
+  const baseRawBlock = buildLegacyBaseRawBlock(builder);
+  const baseWrapped = [
+    '(kicad_symbol_lib',
+    '\t(version 20251024)',
+    '\t(generator "kicad_web_gui")',
+    '\t(generator_version "10.0")',
+    `\t${baseRawBlock}`,
+    ')',
+  ].join('\n');
+
+  const out: ParsedKiCadSymbol[] = [
+    {
+      name: builder.name,
+      refPrefix,
+      properties: { ...builder.properties },
+      rawBlock: baseRawBlock,
+      wrappedLibSexpr: baseWrapped,
+    },
+  ];
+
+  const seenAliases = new Set<string>([builder.name]);
+  for (const rawAlias of builder.aliases) {
+    const aliasName = rawAlias.trim();
+    if (!aliasName || seenAliases.has(aliasName)) continue;
+    seenAliases.add(aliasName);
+
+    const aliasProps: Record<string, string> = {};
+    for (const [k, v] of Object.entries(builder.properties)) {
+      setSafeProp(aliasProps, k, v);
+    }
+    setSafeProp(aliasProps, 'Value', aliasName);
+
+    const aliasRawBlock = buildLegacyAliasRawBlock(
+      aliasName,
+      builder.name,
+      refPrefix,
+      builder.properties,
+    );
+    const aliasWrapped = [
       '(kicad_symbol_lib',
       '\t(version 20251024)',
       '\t(generator "kicad_web_gui")',
       '\t(generator_version "10.0")',
-      ...ordered.map((b) => `\t${b.rawBlock}`),
+      `\t${baseRawBlock}`,
+      `\t${aliasRawBlock}`,
       ')',
     ].join('\n');
 
-    const result: ParsedKiCadSymbol = {
-      name: symBlock.name,
+    out.push({
+      name: aliasName,
+      extendsName: builder.name,
       refPrefix,
-      properties,
-      rawBlock: symBlock.rawBlock,
-      wrappedLibSexpr,
-    };
-    if (symBlock.extendsName) {
-      result.extendsName = symBlock.extendsName;
+      properties: aliasProps,
+      rawBlock: aliasRawBlock,
+      wrappedLibSexpr: aliasWrapped,
+    });
+  }
+
+  return out;
+}
+
+export function parseKiCadLegacyLib(text: string, _libraryName?: string): ParsedKiCadSymbol[] {
+  if (typeof text !== 'string' || !text.trim()) {
+    return [];
+  }
+  const trimmedStart = text.trimStart();
+  if (trimmedStart.startsWith('(')) {
+    return [];
+  }
+
+  const lines = text.split(/\r?\n/);
+  const results: ParsedKiCadSymbol[] = [];
+  let current: LegacySymbolBuilder | null = null;
+  let inDraw = false;
+  let inFpList = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) {
+      continue;
     }
-    return result;
-  });
+
+    if (!current) {
+      if (trimmed.startsWith('DEF ') || trimmed === 'DEF') {
+        const tokens = tokenizeLegacyLibLine(trimmed);
+        const rawName = (tokens[1] ?? '').trim();
+        if (!rawName) continue;
+        const name = rawName.length > 1 && rawName.startsWith('~') ? rawName.slice(1) : rawName;
+        const defRef = (tokens[2] ?? '').trim() || 'U';
+        const offsetMils = Number(tokens[4]);
+        const textOffsetMm = Number.isFinite(offsetMils) && offsetMils >= 0 ? offsetMils * MIL_TO_MM : 0.508;
+        const drawPinNum = (tokens[5] ?? 'Y').toUpperCase();
+        const drawPinName = (tokens[6] ?? 'Y').toUpperCase();
+
+        current = {
+          name,
+          defRef,
+          textOffsetMm,
+          hidePinNumbers: drawPinNum === 'N',
+          hidePinNames: drawPinName === 'N',
+          fields: [],
+          properties: {},
+          fpFilters: [],
+          aliases: [],
+          unitPrimitives: new Map(),
+        };
+        inDraw = false;
+        inFpList = false;
+      }
+      continue;
+    }
+
+    if (trimmed === 'ENDDEF') {
+      results.push(...finalizeLegacySymbol(current));
+      current = null;
+      inDraw = false;
+      inFpList = false;
+      continue;
+    }
+
+    if (trimmed === '$FPLIST') {
+      inFpList = true;
+      continue;
+    }
+    if (trimmed === '$ENDFPLIST') {
+      inFpList = false;
+      continue;
+    }
+    if (inFpList) {
+      current.fpFilters.push(trimmed);
+      continue;
+    }
+
+    if (trimmed === 'DRAW') {
+      inDraw = true;
+      continue;
+    }
+    if (trimmed === 'ENDDRAW') {
+      inDraw = false;
+      continue;
+    }
+
+    if (inDraw) {
+      const tokens = tokenizeLegacyLibLine(trimmed);
+      const kind = tokens[0];
+      if (kind === 'X' && tokens.length >= 12) {
+        const pinName = tokens[1] ?? '~';
+        const pinNum = tokens[2] ?? '';
+        const xMm = (Number(tokens[3]) || 0) * MIL_TO_MM;
+        const yMm = (Number(tokens[4]) || 0) * MIL_TO_MM;
+        const lenMm = Math.max(0, (Number(tokens[5]) || 0) * MIL_TO_MM);
+        const angle = legacyPinOrientToAngle(tokens[6]);
+        const rawNumSz = Number(tokens[7]);
+        const rawNameSz = Number(tokens[8]);
+        const numSzMm = Number.isFinite(rawNumSz) && rawNumSz > 0 ? rawNumSz * MIL_TO_MM : 1.27;
+        const nameSzMm = Number.isFinite(rawNameSz) && rawNameSz > 0 ? rawNameSz * MIL_TO_MM : 1.27;
+        const unit = Number(tokens[9]);
+        const dmg = Number(tokens[10]);
+        const elecType = legacyPinElectricalType(tokens[11]);
+        const { hidden, style } = legacyPinShape(tokens[12]);
+        const hideAttr = hidden ? ' hide' : '';
+        addUnitPrimitive(
+          current,
+          unit,
+          dmg,
+          `(pin ${elecType} ${style} (at ${fmt(xMm)} ${fmt(yMm)} ${angle}) (length ${fmt(lenMm)})${hideAttr} (name "${escapeSexprString(pinName)}" (effects (font (size ${fmt(nameSzMm)} ${fmt(nameSzMm)})))) (number "${escapeSexprString(pinNum)}" (effects (font (size ${fmt(numSzMm)} ${fmt(numSzMm)})))))`,
+        );
+      } else if (kind === 'S' && tokens.length >= 9) {
+        const x1 = (Number(tokens[1]) || 0) * MIL_TO_MM;
+        const y1 = (Number(tokens[2]) || 0) * MIL_TO_MM;
+        const x2 = (Number(tokens[3]) || 0) * MIL_TO_MM;
+        const y2 = (Number(tokens[4]) || 0) * MIL_TO_MM;
+        const unit = Number(tokens[5]);
+        const dmg = Number(tokens[6]);
+        const penMils = Number(tokens[7]);
+        const strokeW = Number.isFinite(penMils) && penMils > 0 ? penMils * MIL_TO_MM : 0.254;
+        const fillType = legacyFillToSexpr(tokens[8]);
+        addUnitPrimitive(
+          current,
+          unit,
+          dmg,
+          `(rectangle (start ${fmt(x1)} ${fmt(y1)}) (end ${fmt(x2)} ${fmt(y2)}) (stroke (width ${fmt(strokeW)}) (type default)) (fill (type ${fillType})))`,
+        );
+      } else if (kind === 'P' && tokens.length >= 6) {
+        const count = Math.max(0, Math.floor(Number(tokens[1]) || 0));
+        const unit = Number(tokens[2]);
+        const dmg = Number(tokens[3]);
+        const penMils = Number(tokens[4]);
+        const strokeW = Number.isFinite(penMils) && penMils > 0 ? penMils * MIL_TO_MM : 0.254;
+        const pts: string[] = [];
+        for (let k = 0; k < count; k += 1) {
+          const xi = 5 + k * 2;
+          const yi = xi + 1;
+          if (yi >= tokens.length) break;
+          const px = (Number(tokens[xi]) || 0) * MIL_TO_MM;
+          const py = (Number(tokens[yi]) || 0) * MIL_TO_MM;
+          pts.push(`(xy ${fmt(px)} ${fmt(py)})`);
+        }
+        if (pts.length >= 2) {
+          const fillType = legacyFillToSexpr(tokens[5 + count * 2]);
+          addUnitPrimitive(
+            current,
+            unit,
+            dmg,
+            `(polyline (pts ${pts.join(' ')}) (stroke (width ${fmt(strokeW)}) (type default)) (fill (type ${fillType})))`,
+          );
+        }
+      } else if (kind === 'C' && tokens.length >= 8) {
+        const cx = (Number(tokens[1]) || 0) * MIL_TO_MM;
+        const cy = (Number(tokens[2]) || 0) * MIL_TO_MM;
+        const r = Math.abs(Number(tokens[3]) || 0) * MIL_TO_MM;
+        const unit = Number(tokens[4]);
+        const dmg = Number(tokens[5]);
+        const penMils = Number(tokens[6]);
+        const strokeW = Number.isFinite(penMils) && penMils > 0 ? penMils * MIL_TO_MM : 0.254;
+        const fillType = legacyFillToSexpr(tokens[7]);
+        addUnitPrimitive(
+          current,
+          unit,
+          dmg,
+          `(circle (center ${fmt(cx)} ${fmt(cy)}) (radius ${fmt(r)}) (stroke (width ${fmt(strokeW)}) (type default)) (fill (type ${fillType})))`,
+        );
+      } else if (kind === 'A' && tokens.length >= 10) {
+        const cx = (Number(tokens[1]) || 0) * MIL_TO_MM;
+        const cy = (Number(tokens[2]) || 0) * MIL_TO_MM;
+        const r = Math.abs(Number(tokens[3]) || 0) * MIL_TO_MM;
+        const startTenths = Number(tokens[4]) || 0;
+        const endTenths = Number(tokens[5]) || 0;
+        const unit = Number(tokens[6]);
+        const dmg = Number(tokens[7]);
+        const penMils = Number(tokens[8]);
+        const strokeW = Number.isFinite(penMils) && penMils > 0 ? penMils * MIL_TO_MM : 0.254;
+        const fillType = legacyFillToSexpr(tokens[9]);
+
+        const a1 = ((startTenths / 10) * Math.PI) / 180;
+        const a2 = ((endTenths / 10) * Math.PI) / 180;
+        let delta = (a2 - a1) % (2 * Math.PI);
+        if (delta > Math.PI) delta -= 2 * Math.PI;
+        if (delta < -Math.PI) delta += 2 * Math.PI;
+
+        const hasExplicitEndpoints =
+          tokens.length >= 14 &&
+          Number.isFinite(Number(tokens[10])) &&
+          Number.isFinite(Number(tokens[11])) &&
+          Number.isFinite(Number(tokens[12])) &&
+          Number.isFinite(Number(tokens[13]));
+
+        let sx: number;
+        let sy: number;
+        let mx: number;
+        let my: number;
+        let ex: number;
+        let ey: number;
+
+        if (hasExplicitEndpoints) {
+          sx = Number(tokens[10]) * MIL_TO_MM;
+          sy = Number(tokens[11]) * MIL_TO_MM;
+          ex = Number(tokens[12]) * MIL_TO_MM;
+          ey = Number(tokens[13]) * MIL_TO_MM;
+          const angS = Math.atan2(sy - cy, sx - cx);
+          const angE = Math.atan2(ey - cy, ex - cx);
+          let expDelta = (angE - angS) % (2 * Math.PI);
+          if (expDelta > Math.PI) expDelta -= 2 * Math.PI;
+          if (expDelta < -Math.PI) expDelta += 2 * Math.PI;
+          const midAng = angS + expDelta / 2;
+          mx = cx + r * Math.cos(midAng);
+          my = cy + r * Math.sin(midAng);
+        } else {
+          sx = cx + r * Math.cos(a1);
+          sy = cy + r * Math.sin(a1);
+          const midAng = a1 + delta / 2;
+          mx = cx + r * Math.cos(midAng);
+          my = cy + r * Math.sin(midAng);
+          ex = cx + r * Math.cos(a1 + delta);
+          ey = cy + r * Math.sin(a1 + delta);
+        }
+
+        addUnitPrimitive(
+          current,
+          unit,
+          dmg,
+          `(arc (start ${fmt(sx)} ${fmt(sy)}) (mid ${fmt(mx)} ${fmt(my)}) (end ${fmt(ex)} ${fmt(ey)}) (stroke (width ${fmt(strokeW)}) (type default)) (fill (type ${fillType})))`,
+        );
+      }
+      continue;
+    }
+
+    const tokens = tokenizeLegacyLibLine(trimmed);
+    const head = tokens[0] ?? '';
+    if (head === 'ALIAS') {
+      for (let idx = 1; idx < tokens.length; idx += 1) {
+        if (tokens[idx]) {
+          current.aliases.push(tokens[idx]);
+        }
+      }
+      continue;
+    }
+
+    const fieldMatch = /^F(\d+)$/.exec(head);
+    if (fieldMatch) {
+      const fieldIdx = Number(fieldMatch[1]);
+      const value = tokens[1] ?? '';
+      const xMm = (Number(tokens[2]) || 0) * MIL_TO_MM;
+      const yMm = (Number(tokens[3]) || 0) * MIL_TO_MM;
+      const rawDim = Number(tokens[4]);
+      const sizeMm = Number.isFinite(rawDim) && rawDim > 0 ? rawDim * MIL_TO_MM : 1.27;
+      const angle = (tokens[5] ?? 'H').toUpperCase() === 'V' ? 90 : 0;
+      const hidden = (tokens[6] ?? 'V').toUpperCase() === 'I';
+
+      let key: string;
+      if (fieldIdx === 0) key = 'Reference';
+      else if (fieldIdx === 1) key = 'Value';
+      else if (fieldIdx === 2) key = 'Footprint';
+      else if (fieldIdx === 3) key = 'Datasheet';
+      else {
+        const trailingName = tokens.length >= 10 ? tokens[9]?.trim() : '';
+        key = trailingName || `Field${fieldIdx}`;
+      }
+
+      if (!UNSAFE_KEYS.has(key)) {
+        setSafeProp(current.properties, key, value);
+        current.fields.push({
+          key,
+          value,
+          xMm,
+          yMm,
+          sizeMm,
+          angle,
+          hidden,
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
+// ============================================================================
+// 1c. Embedded Schematic Symbol Extractor (.kicad_sch -> lib_symbols)
+// ============================================================================
+
+export function extractLibSymbolsFromKiCadSch(text: string): ParsedKiCadSymbol[] {
+  if (typeof text !== 'string' || !text.trim()) {
+    return [];
+  }
+
+  let pos = skipWsAndComments(text, 0);
+  if (pos >= text.length || text[pos] !== '(') {
+    return [];
+  }
+
+  const rootEnd = findMatchingParen(text, pos);
+  const rootTag = readAtom(text, pos + 1);
+  if (!rootTag || rootTag.quoted || rootTag.value !== 'kicad_sch') {
+    return [];
+  }
+
+  const extracted: ExtractedSymbolBlock[] = [];
+  pos = rootTag.nextPos;
+  while (pos < rootEnd - 1) {
+    pos = skipWsAndComments(text, pos);
+    if (pos >= rootEnd - 1 || text[pos] === ')') break;
+    if (text[pos] === '(') {
+      const childEnd = findMatchingParen(text, pos);
+      const childTag = readAtom(text, pos + 1);
+      if (childTag && !childTag.quoted && childTag.value === 'lib_symbols') {
+        let symPos = childTag.nextPos;
+        while (symPos < childEnd - 1) {
+          symPos = skipWsAndComments(text, symPos);
+          if (symPos >= childEnd - 1 || text[symPos] === ')') break;
+          if (text[symPos] === '(') {
+            const symEnd = findMatchingParen(text, symPos);
+            const symTag = readAtom(text, symPos + 1);
+            if (symTag && !symTag.quoted && symTag.value === 'symbol') {
+              const nameTok = readAtom(text, symTag.nextPos);
+              if (nameTok && nameTok.value) {
+                extracted.push(
+                  parseTopLevelSymbolBlock(text.slice(symPos, symEnd), nameTok.value),
+                );
+              }
+            }
+            symPos = symEnd;
+          } else {
+            const tok = readAtom(text, symPos);
+            symPos = tok ? tok.nextPos : symPos + 1;
+          }
+        }
+      }
+      pos = childEnd;
+    } else {
+      const tok = readAtom(text, pos);
+      pos = tok ? tok.nextPos : pos + 1;
+    }
+  }
+
+  return finalizeExtractedSymbolBlocks(extracted);
 }
 
 // ============================================================================
