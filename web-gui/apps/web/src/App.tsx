@@ -3,13 +3,17 @@ import type {
   EditorKind,
   HostConfig,
   LibraryProvider,
+  ProfileProvider,
+  UserProfileV1,
   WorkspaceProvider,
   WorkspaceServices,
 } from '@kicad-web-gui/protocol';
 import {
+  buildKiCadConfigFilesFromProfile,
   createTranslator,
   loadHostConfig,
   useLocaleStore,
+  useProfileStore,
   useTaskStore,
   useWorkspaceStore,
 } from '@kicad-web-gui/core';
@@ -18,10 +22,14 @@ import {
   DemoProvider,
   FflateArchiveExporter,
   FileSystemAccessProvider,
+  HttpProfileProvider,
+  IndexedDbProfileProvider,
+  LocalDirProfileProvider,
   NewProjectProvider,
   SqliteDblLibraryProvider,
   StandardLibraryProvider,
   ZipAndFolderFallbackProvider,
+  type FsProfileDirectoryHandleLike,
 } from '@kicad-web-gui/providers';
 import { WorkbenchShell } from '@kicad-web-gui/ui';
 
@@ -55,7 +63,16 @@ async function detectBundledWasmRuntime(wasmUrl: string, signal?: AbortSignal): 
   }
 }
 
-function createStandaloneServices(wasmUrl?: string): WorkspaceServices {
+interface ProfileServicesWiring {
+  profileProvider?: ProfileProvider;
+  connectLocalProfileDir?: () => Promise<void>;
+  onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
+}
+
+function createStandaloneServices(
+  wasmUrl?: string,
+  wiring?: ProfileServicesWiring,
+): WorkspaceServices {
   const workspaceProviders: WorkspaceProvider[] = [
     new FileSystemAccessProvider(),
     new ZipAndFolderFallbackProvider(),
@@ -69,11 +86,30 @@ function createStandaloneServices(wasmUrl?: string): WorkspaceServices {
   ];
 
   return {
-    engineFactory: (kind: EditorKind) =>
-      wasmUrl ? createEngineAdapter('wasm', { kind, wasmUrl }) : createEngineAdapter('mock', { kind }),
+    engineFactory: (kind: EditorKind) => {
+      const engineOptions = {
+        kind,
+        wasmUrl,
+        getInitialProfile: () => useProfileStore.getState().profile,
+        buildProfileConfigFiles: (profile: UserProfileV1) =>
+          buildKiCadConfigFilesFromProfile(profile),
+        onGridChanged: (edKind: EditorKind, visible: boolean, stepMm: number) => {
+          if (wiring?.onGridChanged) {
+            wiring.onGridChanged(edKind, visible, stepMm);
+          } else if (useProfileStore.getState().loaded) {
+            useProfileStore.getState().updateEditorGrid(edKind, { visible, stepMm });
+          }
+        },
+      };
+      return wasmUrl
+        ? createEngineAdapter('wasm', engineOptions)
+        : createEngineAdapter('mock', engineOptions);
+    },
     archiveExporter: new FflateArchiveExporter(),
     workspaceProviders,
     libraryProviders,
+    profileProvider: wiring?.profileProvider,
+    connectLocalProfileDir: wiring?.connectLocalProfileDir,
   };
 }
 
@@ -83,8 +119,102 @@ export const App: React.FC = () => {
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    let suppressLocaleToProfile = false;
+    let applyingProfileSync = false;
 
-    const standalone = createStandaloneServices();
+    const handleEngineGridChanged = (edKind: EditorKind, visible: boolean, stepMm: number): void => {
+      if (applyingProfileSync) {
+        return;
+      }
+      if (useProfileStore.getState().loaded) {
+        useProfileStore.getState().updateEditorGrid(edKind, { visible, stepMm });
+      }
+    };
+
+    const connectLocalProfileDir = async (): Promise<void> => {
+      if (typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
+        throw new Error('File System Access API (showDirectoryPicker) is not available in this browser.');
+      }
+      const picker = (
+        window as unknown as {
+          showDirectoryPicker?: (options?: {
+            mode?: 'read' | 'readwrite';
+          }) => Promise<FsProfileDirectoryHandleLike>;
+        }
+      ).showDirectoryPicker;
+      if (typeof picker !== 'function') {
+        throw new Error('File System Access API (showDirectoryPicker) is not supported.');
+      }
+
+      const dirHandle = await picker({ mode: 'readwrite' });
+      const localProvider = new LocalDirProfileProvider(dirHandle);
+
+      const existing = await localProvider.loadProfile();
+      if (existing) {
+        suppressLocaleToProfile = true;
+        try {
+          await useProfileStore.getState().initProfile(localProvider);
+        } finally {
+          suppressLocaleToProfile = false;
+        }
+      } else {
+        useProfileStore.getState().setProvider(localProvider);
+        await useProfileStore.getState().replaceProfile(useProfileStore.getState().profile);
+      }
+
+      const ws = useWorkspaceStore.getState();
+      if (ws.services) {
+        ws.registerServices({
+          ...ws.services,
+          profileProvider: localProvider,
+          connectLocalProfileDir,
+        });
+      }
+    };
+
+    let lastLoaded = useProfileStore.getState().loaded;
+    let lastProfile = useProfileStore.getState().profile;
+
+    const unsubProfile = useProfileStore.subscribe((state) => {
+      if (!state.loaded) {
+        lastLoaded = false;
+        return;
+      }
+      const becameLoaded = !lastLoaded && state.loaded;
+      const profileChanged = state.profile !== lastProfile;
+      if (!becameLoaded && !profileChanged) {
+        return;
+      }
+      lastLoaded = true;
+      lastProfile = state.profile;
+
+      const engines = useWorkspaceStore.getState().engines;
+      applyingProfileSync = true;
+      try {
+        for (const engine of engines.values()) {
+          if (engine.ready === true && typeof engine.applyUserProfile === 'function') {
+            void engine.applyUserProfile(state.profile).catch(() => {});
+          }
+        }
+      } finally {
+        applyingProfileSync = false;
+      }
+    });
+
+    const unsubLocale = useLocaleStore.subscribe((state, prevState) => {
+      if (suppressLocaleToProfile || state.locale === prevState.locale) {
+        return;
+      }
+      const profState = useProfileStore.getState();
+      if (profState.loaded && profState.profile.ui.locale !== state.locale) {
+        profState.updateProfile({ ui: { locale: state.locale } });
+      }
+    });
+
+    const standalone = createStandaloneServices(undefined, {
+      connectLocalProfileDir,
+      onGridChanged: handleEngineGridChanged,
+    });
     useWorkspaceStore.getState().registerServices(standalone);
 
     void (async () => {
@@ -107,6 +237,32 @@ export const App: React.FC = () => {
 
       setHostConfig(loadedConfig);
 
+      const initialProfileProvider: ProfileProvider = loadedConfig.profile?.endpoint
+        ? new HttpProfileProvider(loadedConfig.profile)
+        : new IndexedDbProfileProvider();
+
+      suppressLocaleToProfile = true;
+      try {
+        await useProfileStore.getState().initProfile(initialProfileProvider);
+      } catch {
+        // initProfile handles provider load errors non-fatally and falls back to defaults.
+      } finally {
+        suppressLocaleToProfile = false;
+      }
+
+      if (cancelled) {
+        return;
+      }
+
+      const resolvedProfileProvider =
+        useProfileStore.getState().provider ?? initialProfileProvider;
+      const baseServices: WorkspaceServices = {
+        ...standalone,
+        profileProvider: resolvedProfileProvider,
+        connectLocalProfileDir,
+      };
+      useWorkspaceStore.getState().registerServices(baseServices);
+
       const wasmUrl = loadedConfig.engine?.wasmUrl ?? 'engine/kicad_editor.js';
       const requestedMode = resolveRequestedEngineMode(loadedConfig);
       const useWasm =
@@ -117,7 +273,20 @@ export const App: React.FC = () => {
         return;
       }
 
-      const activeStandalone = useWasm ? createStandaloneServices(wasmUrl) : standalone;
+      const activeProfileProvider =
+        useProfileStore.getState().provider ?? resolvedProfileProvider;
+      const activeStandalone = useWasm
+        ? createStandaloneServices(wasmUrl, {
+            profileProvider: activeProfileProvider,
+            connectLocalProfileDir,
+            onGridChanged: handleEngineGridChanged,
+          })
+        : {
+            ...baseServices,
+            profileProvider: activeProfileProvider,
+            connectLocalProfileDir,
+          };
+
       if (useWasm) {
         useWorkspaceStore.getState().registerServices(activeStandalone);
       }
@@ -144,8 +313,13 @@ export const App: React.FC = () => {
           ? [...activeStandalone.libraryProviders, bundle.libraryProvider]
           : [...activeStandalone.libraryProviders];
 
+        const latestProfileProvider =
+          useProfileStore.getState().provider ?? activeStandalone.profileProvider;
+
         useWorkspaceStore.getState().registerServices({
           ...activeStandalone,
+          profileProvider: latestProfileProvider,
+          connectLocalProfileDir,
           workspaceProviders,
           libraryProviders,
         });
@@ -166,6 +340,8 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
       controller.abort();
+      unsubProfile();
+      unsubLocale();
     };
   }, []);
 

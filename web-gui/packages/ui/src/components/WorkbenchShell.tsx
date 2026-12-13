@@ -16,6 +16,7 @@ import {
   findProjectChoices,
   useLayoutStore,
   useLocaleStore,
+  useProfileStore,
   useTaskStore,
   useWorkspaceStore,
   type PanelId,
@@ -522,7 +523,15 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         isChecked: () => Boolean(getEngine()?.getStatus().gridVisible),
         run: () => {
           const eng = getEngine();
-          if (eng) eng.setGrid(!eng.getStatus().gridVisible);
+          const tab = getActiveTab();
+          if (eng) {
+            const nextVisible = !eng.getStatus().gridVisible;
+            eng.setGrid(nextVisible);
+            const profileState = useProfileStore.getState();
+            if (profileState.loaded && tab) {
+              profileState.updateEditorGrid(tab.kind, { visible: nextVisible });
+            }
+          }
         },
       },
       {
@@ -797,8 +806,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       {
         id: 'settings.preferences',
         labelKey: 'commands.preferences',
+        shortcut: 'Ctrl+,',
         category: 'Settings',
-        run: () => setDialog({ kind: 'grid-options' }),
+        run: () => setDialog({ kind: 'preferences' }),
       },
       {
         id: 'settings.switchLocale',
@@ -864,6 +874,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
           KeyB: e.altKey ? 'view.toggleRight' : 'view.toggleLeft',
           KeyZ: e.shiftKey ? 'edit.redo' : 'edit.undo',
           KeyY: 'edit.redo',
+          Comma: 'settings.preferences',
         };
         const cmdId = map[e.code];
         if (cmdId) {

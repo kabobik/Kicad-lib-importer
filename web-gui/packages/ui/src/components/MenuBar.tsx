@@ -160,7 +160,7 @@ export const MenuBar: React.FC = () => {
         id: 'settings',
         labelKey: 'menu.settings',
         items: [
-          { id: 'settings.preferences', labelKey: 'commands.preferences' },
+          { id: 'settings.preferences', labelKey: 'commands.preferences', shortcut: 'Ctrl+,' },
           { id: 'view.gridOptions', labelKey: 'commands.gridOptions' },
           { id: 'settings.switchLocale', labelKey: 'commands.switchLocale' },
         ],

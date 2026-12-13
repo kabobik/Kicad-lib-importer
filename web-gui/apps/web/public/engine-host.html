@@ -151,19 +151,70 @@
         return null;
       }
 
+      const ALLOWED_CONFIG_FILES = new Set([
+        'kicad_common.json',
+        'eeschema.json',
+        'pcbnew.json',
+        'symbol_editor.json',
+        'fpedit.json',
+      ]);
+
+      function safeConfigRel(path) {
+        if (typeof path !== 'string' || !path || path.startsWith('/') || /[\\\x00-\x1f]/.test(path)) {
+          return null;
+        }
+        const parts = path.split('/');
+        if (parts.some((p) => !p || p === '.' || p === '..')) {
+          return null;
+        }
+        if (parts.length === 1) {
+          return ALLOWED_CONFIG_FILES.has(parts[0]) ? parts[0] : null;
+        }
+        if (parts.length === 2 && parts[0] === 'colors' && parts[1].endsWith('.json') && parts[1].length > 5) {
+          return path;
+        }
+        return null;
+      }
+
+      function parseProfileGrid(profileJson, editorKind) {
+        const parsed = typeof profileJson === 'string' ? safeJson(profileJson, null) : profileJson;
+        if (!parsed || typeof parsed !== 'object') return null;
+        const ed = parsed.editors && typeof parsed.editors === 'object' ? parsed.editors[editorKind] : null;
+        const g = ed && typeof ed === 'object' ? ed.grid : null;
+        if (!g || typeof g !== 'object') return null;
+        const out = {};
+        if (typeof g.visible === 'boolean') out.visible = g.visible;
+        if (typeof g.stepMm === 'number' && Number.isFinite(g.stepMm) && g.stepMm > 0) {
+          out.stepMm = g.stepMm;
+        }
+        return Object.keys(out).length ? out : null;
+      }
+
+      let activeDisposeCleanup = null;
+
       window.KiCadWebHost = {
-        async load(wasmScriptUrl, kind) {
+        async load(wasmScriptUrl, kind, profileInit) {
           const baseUrl = new URL('.', wasmScriptUrl).href;
           const asset = (name) => new URL(name, baseUrl).href;
           const isBoard = kind === 'pcb' || kind === 'fp';
 
           const stagedFiles = new Map();
           const originalFiles = new Map();
+          const transientRestoredPaths = new Set();
           const layerCanonicalToId = new Map();
+          let initialProfileJson =
+            profileInit && typeof profileInit.profileJson === 'string' && profileInit.profileJson
+              ? profileInit.profileJson
+              : null;
+          let initialProfileConfigFiles =
+            profileInit && profileInit.configFilesJson !== undefined
+              ? profileInit.configFilesJson
+              : null;
           let eventHandler = null;
           let fault = '';
           let runtimeBooted = false;
           let entryFile = '';
+          let projectManifest = '';
           let currentSheetFile = '';
           let activeTool = 'select';
           let activeLayerName = 'F.Cu';
@@ -651,6 +702,21 @@
                 ]) {
                   disk.writeFile(CONFIG_DIR + '/' + f, '(' + t + '\n (version 7)\n)\n');
                 }
+                if (initialProfileConfigFiles) {
+                  const cfgMap = typeof initialProfileConfigFiles === 'string'
+                    ? safeJson(initialProfileConfigFiles, null)
+                    : initialProfileConfigFiles;
+                  if (cfgMap && typeof cfgMap === 'object' && !Array.isArray(cfgMap)) {
+                    for (const [rawName, rawContent] of Object.entries(cfgMap)) {
+                      const relName = safeConfigRel(rawName);
+                      if (!relName || typeof rawContent !== 'string') continue;
+                      const dst = CONFIG_DIR + '/' + relName;
+                      const parent = dst.slice(0, dst.lastIndexOf('/'));
+                      disk.mkdirTree(parent);
+                      disk.writeFile(dst, rawContent);
+                    }
+                  }
+                }
                 disk.mkdirTree(RESOURCES_DIR);
                 disk.writeFile(RESOURCES_DIR + '/images.tar.gz', imagesBytes);
                 disk.mkdirTree(WORK_ROOT);
@@ -685,16 +751,43 @@
             try { getMod().kicadSetChrome?.(false); } catch {}
           }
 
+          activeDisposeCleanup = () => {
+            initialProfileJson = null;
+            initialProfileConfigFiles = null;
+            transientRestoredPaths.clear();
+            projectManifest = '';
+          };
+
           return {
             bridgeVersion: 1,
             setEventHandler(fn) {
               eventHandler = fn;
             },
+            setInitialProfile(profileJson, configFilesJson) {
+              initialProfileJson =
+                typeof profileJson === 'string' && profileJson ? profileJson : null;
+              if (configFilesJson !== undefined) {
+                initialProfileConfigFiles = configFilesJson;
+              }
+            },
             writeFile(path, bytes) {
               const rel = safeRel(path);
               const copy = new Uint8Array(bytes);
               stagedFiles.set(rel, copy);
+              transientRestoredPaths.delete(rel);
               if (!originalFiles.has(rel)) originalFiles.set(rel, new Uint8Array(copy));
+              if (runtimeBooted && getFs()) {
+                const disk = getFs();
+                const dst = WORK_ROOT + rel;
+                disk.mkdirTree(dst.slice(0, dst.lastIndexOf('/')));
+                disk.writeFile(dst, copy);
+              }
+            },
+            writeTransientFile(path, bytes) {
+              const rel = safeRel(path);
+              const copy = new Uint8Array(bytes);
+              stagedFiles.set(rel, copy);
+              transientRestoredPaths.add(rel);
               if (runtimeBooted && getFs()) {
                 const disk = getFs();
                 const dst = WORK_ROOT + rel;
@@ -715,6 +808,7 @@
             deleteFile(path) {
               const rel = safeRel(path);
               stagedFiles.delete(rel);
+              transientRestoredPaths.delete(rel);
               if (runtimeBooted && getFs()) {
                 const disk = getFs();
                 const full = WORK_ROOT + rel;
@@ -723,6 +817,7 @@
             },
             async openDocument(entryPath, _docKind, projectManifestPath) {
               entryFile = safeRel(entryPath);
+              projectManifest = projectManifestPath ? safeRel(projectManifestPath) : '';
               await bootRuntimeIfNeeded();
               loadingEl.textContent = 'Opening ' + entryFile + '…';
               const m = getMod();
@@ -743,6 +838,23 @@
               try { m.kicadSetDarkChrome?.(true); } catch {}
               // Arm GAL canvas event hooks (onSelection, onCursor, onViewport, onItems)
               try { m.kicadCollabPresenceStart?.(); } catch {}
+              if (initialProfileJson && typeof m.kicadWebApplyProfile === 'function') {
+                const applied = m.kicadWebApplyProfile(initialProfileJson) !== false;
+                try { m.kicadSetChrome?.(false); } catch {}
+                if (applied) {
+                  const pg = parseProfileGrid(initialProfileJson, kind);
+                  if (pg) {
+                    if (typeof pg.visible === 'boolean') {
+                      gridVisible = pg.visible;
+                      pendingGrid.visible = pg.visible;
+                    }
+                    if (typeof pg.stepMm === 'number') {
+                      gridStepMm = pg.stepMm;
+                      pendingGrid.stepMm = pg.stepMm;
+                    }
+                  }
+                }
+              }
               const scheduleSync = () => setTimeout(() => syncSelectionFromEngine(false), 60);
               window.addEventListener('mouseup', scheduleSync, true);
               window.addEventListener('keyup', scheduleSync, true);
@@ -1197,6 +1309,123 @@
             redo() {
               return Boolean(getMod()?.kicadTestRunAction?.('common.Interactive.redo'));
             },
+            applyUserProfile(profileJson) {
+              const raw = typeof profileJson === 'string' ? profileJson : JSON.stringify(profileJson || {});
+              initialProfileJson = raw;
+              const m = getMod();
+              if (!runtimeBooted || !m || typeof m.kicadWebApplyProfile !== 'function') {
+                return false;
+              }
+              const ok = m.kicadWebApplyProfile(raw) !== false;
+              try { m.kicadSetChrome?.(false); } catch {}
+              if (!ok) return false;
+              const pg = parseProfileGrid(raw, kind);
+              if (pg) {
+                if (typeof pg.visible === 'boolean') {
+                  gridVisible = pg.visible;
+                  pendingGrid.visible = pg.visible;
+                }
+                if (typeof pg.stepMm === 'number') {
+                  gridStepMm = pg.stepMm;
+                  pendingGrid.stepMm = pg.stepMm;
+                }
+              } else if (typeof m.kicadWebGetGrid === 'function') {
+                const g = safeJson(m.kicadWebGetGrid(), null);
+                if (g) {
+                  if (typeof g.visible === 'boolean') {
+                    gridVisible = g.visible;
+                    pendingGrid.visible = g.visible;
+                  }
+                  if (typeof g.stepMm === 'number' && g.stepMm > 0) {
+                    gridStepMm = g.stepMm;
+                    pendingGrid.stepMm = g.stepMm;
+                  }
+                }
+              }
+              push('statusChanged', buildStatus());
+              push('appearanceChanged', { state: buildAppearance() });
+              return true;
+            },
+            getProjectLocalStateJson() {
+              const m = getMod();
+              const disk = getFs();
+              if (runtimeBooted && m && typeof m.kicadWebFlushProjectLocalState === 'function') {
+                try { m.kicadWebFlushProjectLocalState(); } catch {}
+              }
+              const candidates = [];
+              if (runtimeBooted && disk) {
+                function walkPrl(dir) {
+                  let entries = [];
+                  try {
+                    entries = disk.readdir(WORK_ROOT + dir);
+                  } catch {
+                    return;
+                  }
+                  for (const name of entries) {
+                    if (name === '.' || name === '..') continue;
+                    const rel = dir + name;
+                    let st;
+                    try {
+                      st = disk.lstat(WORK_ROOT + rel);
+                    } catch {
+                      continue;
+                    }
+                    if (disk.isDir(st.mode)) {
+                      walkPrl(rel + '/');
+                      continue;
+                    }
+                    if (!disk.isFile(st.mode)) continue;
+                    if (/\.kicad_prl$/i.test(name)) {
+                      candidates.push(rel);
+                    }
+                  }
+                }
+                walkPrl('');
+              } else {
+                for (const rel of stagedFiles.keys()) {
+                  if (/\.kicad_prl$/i.test(rel)) {
+                    candidates.push(rel);
+                  }
+                }
+              }
+              if (!candidates.length) return null;
+              candidates.sort();
+              const refSource = projectManifest || entryFile || '';
+              const refBase = refSource.split('/').pop() || '';
+              const stem = refBase.replace(/\.[^.]+$/, '');
+              const preferred = stem ? (stem + '.kicad_prl').toLowerCase() : '';
+              const ordered = preferred
+                ? [
+                    ...candidates.filter((rel) => (rel.split('/').pop() || '').toLowerCase() === preferred),
+                    ...candidates.filter((rel) => (rel.split('/').pop() || '').toLowerCase() !== preferred),
+                  ]
+                : candidates;
+              const decoder = new TextDecoder();
+              for (const rel of ordered) {
+                let rawBytes = null;
+                if (runtimeBooted && disk) {
+                  try {
+                    if (disk.analyzePath(WORK_ROOT + rel).exists) {
+                      rawBytes = disk.readFile(WORK_ROOT + rel);
+                    }
+                  } catch {
+                    rawBytes = null;
+                  }
+                } else {
+                  rawBytes = stagedFiles.get(rel) || null;
+                }
+                if (!rawBytes) continue;
+                const text = typeof rawBytes === 'string' ? rawBytes : decoder.decode(rawBytes);
+                if (!text || !text.trim()) continue;
+                try {
+                  JSON.parse(text);
+                } catch {
+                  continue;
+                }
+                return JSON.stringify({ path: rel, json: text });
+              }
+              return null;
+            },
             async saveModifiedPathsJson() {
               const m = getMod();
               const disk = getFs();
@@ -1214,7 +1443,7 @@
                 for (const name of disk.readdir(WORK_ROOT + dir)) {
                   if (name === '.' || name === '..') continue;
                   const rel = dir + name;
-                  if (isTransient(name) && !originalFiles.has(rel)) continue;
+                  if ((isTransient(name) && !originalFiles.has(rel)) || transientRestoredPaths.has(rel)) continue;
                   const st = disk.lstat(WORK_ROOT + rel);
                   if (disk.isDir(st.mode)) { walk(rel + '/'); continue; }
                   if (!disk.isFile(st.mode)) continue;
@@ -1233,6 +1462,8 @@
           };
         },
         dispose() {
+          try { activeDisposeCleanup?.(); } catch {}
+          activeDisposeCleanup = null;
           window.kicadCollab = undefined;
           window.Module = undefined;
         },

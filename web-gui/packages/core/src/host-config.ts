@@ -1,4 +1,4 @@
-import type { HostConfig } from '@kicad-web-gui/protocol';
+import type { HostConfig, HostProfileConfig } from '@kicad-web-gui/protocol';
 
 export class HostConfigError extends Error {
   constructor(message: string) {
@@ -47,6 +47,92 @@ function assertTemplatePlaceholder(pathname: string, fieldName: string): void {
       `Invalid host config endpoint "${fieldName}": template must contain "/0/".`,
     );
   }
+}
+
+function validateProfileConfig(rawProfile: unknown, expectedOrigin: string): HostProfileConfig {
+  if (typeof rawProfile !== 'object' || rawProfile === null || Array.isArray(rawProfile)) {
+    throw new HostConfigError('Host config "profile" must be a plain JSON object.');
+  }
+
+  const profileObj = rawProfile as Record<string, unknown>;
+  if (typeof profileObj.endpoint !== 'string') {
+    throw new HostConfigError('Host config "profile.endpoint" must be a non-empty string.');
+  }
+
+  const trimmed = profileObj.endpoint.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('//') || /[\r\n]/.test(trimmed)) {
+    throw new HostConfigError(
+      'Invalid host config "profile.endpoint": must be a non-empty relative path "/" or http(s) URL.',
+    );
+  }
+
+  let normalizedEndpoint: string;
+  if (trimmed.startsWith('/')) {
+    let resolved: URL;
+    try {
+      resolved = new URL(trimmed, expectedOrigin);
+    } catch {
+      throw new HostConfigError('Invalid host config "profile.endpoint" relative URL.');
+    }
+    if (resolved.origin !== expectedOrigin) {
+      throw new HostConfigError(
+        `Invalid host config "profile.endpoint": resolved origin "${resolved.origin}" does not match "${expectedOrigin}".`,
+      );
+    }
+    normalizedEndpoint = trimmed.replace(/\/+$/, '') || '/';
+  } else {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new HostConfigError('Invalid host config "profile.endpoint" URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new HostConfigError(
+        `Invalid host config "profile.endpoint" protocol "${parsed.protocol}": only http(s) or relative "/" paths are allowed.`,
+      );
+    }
+    normalizedEndpoint = trimmed.replace(/\/+$/, '');
+  }
+
+  const result: HostProfileConfig = { endpoint: normalizedEndpoint };
+
+  if (profileObj.headers !== undefined) {
+    if (
+      typeof profileObj.headers !== 'object' ||
+      profileObj.headers === null ||
+      Array.isArray(profileObj.headers)
+    ) {
+      throw new HostConfigError('Host config "profile.headers" must be a plain object.');
+    }
+    const headers: Record<string, string> = {};
+    for (const [key, val] of Object.entries(profileObj.headers as Record<string, unknown>)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        continue;
+      }
+      if (typeof val !== 'string') {
+        throw new HostConfigError(
+          `Host config "profile.headers.${key}" must be a string value.`,
+        );
+      }
+      if (/[\r\n]/.test(key) || /[\r\n]/.test(val)) {
+        throw new HostConfigError(
+          `Invalid host config "profile.headers.${key}": CR/LF characters are not allowed.`,
+        );
+      }
+      headers[key] = val;
+    }
+    result.headers = headers;
+  }
+
+  if (profileObj.withCredentials !== undefined) {
+    if (typeof profileObj.withCredentials !== 'boolean') {
+      throw new HostConfigError('Host config "profile.withCredentials" must be a boolean.');
+    }
+    result.withCredentials = profileObj.withCredentials;
+  }
+
+  return result;
 }
 
 /**
@@ -110,6 +196,10 @@ export function validateHostConfig(raw: unknown, origin?: string): HostConfig {
     }
 
     result.edaCore = normalizedEdaCore;
+  }
+
+  if (record.profile !== undefined && record.profile !== null) {
+    result.profile = validateProfileConfig(record.profile, getExpectedOrigin(origin));
   }
 
   return result;

@@ -310,6 +310,12 @@ export interface EngineAdapter {
   redo(): Promise<void>;
   save(): Promise<FileDelta[]>;
   syncFile(path: string, bytes: Uint8Array | null): Promise<void>;
+
+  // Profile & Project Local State
+  applyUserProfile?(profile: UserProfileV1): Promise<void>;
+  getProjectLocalState?(): Promise<{ path: string; json: string } | null>;
+  getProjectLocalStateSync?(): { path: string; json: string } | null;
+  setTransientProjectPaths?(paths: ReadonlyArray<string>): void;
 }
 
 // ============================================================================
@@ -386,6 +392,8 @@ export interface WorkspaceServices {
   archiveExporter?: ProjectArchiveExporter;
   workspaceProviders: WorkspaceProvider[];
   libraryProviders: LibraryProvider[];
+  profileProvider?: ProfileProvider;
+  connectLocalProfileDir?: () => Promise<void>;
 }
 
 export interface LibraryFieldDef {
@@ -445,6 +453,7 @@ export interface HostConfig {
     viewer?: string;
     libraryQuery?: string;
   };
+  profile?: HostProfileConfig;
 }
 
 export interface CommandDef {
@@ -463,4 +472,124 @@ export interface BackgroundTask {
   progress?: number;            // 0..1 indeterminate if undefined
   cancellable: boolean;
   cancel: () => void;
+}
+
+// ============================================================================
+// 4.7 UserProfile v1, ProfileProvider & HostProfileConfig
+// ============================================================================
+
+export type GridStyle = 'dots' | 'lines' | 'small_crosses';
+export type DisplayUnits = 'mm' | 'mil' | 'in';
+export type CursorStyle = 'small_cross' | 'full_cross';
+export type RoutingMode = 'highlight' | 'shove' | 'walkaround';
+export type MagneticOption = 'off' | 'routing' | 'always';
+export type ProfileProviderKind = 'indexeddb' | 'local-dir' | 'http' | 'memory';
+
+export interface EditorGridSettings {
+  visible: boolean;
+  stepMm: number;
+  presetsMm: number[];
+  style: GridStyle;
+  minSpacingPx: number;
+  overridesEnabled: boolean;
+}
+
+export interface EditorProfileSettings {
+  grid: EditorGridSettings;
+  units: DisplayUnits;
+  cursorStyle: CursorStyle;
+  // Optional PCB / Footprint display fields
+  trackFill?: boolean;
+  viaFill?: boolean;
+  padFill?: boolean;
+  padNumbers?: boolean;
+  padClearance?: boolean;
+  ratsnestGlobal?: boolean;
+  ratsnestFootprint?: boolean;
+  showPageBorders?: boolean;
+  // Optional Schematic / Symbol display fields
+  showHiddenPins?: boolean;
+  showHiddenFields?: boolean;
+  showDirectiveLabels?: boolean;
+  showErcErrors?: boolean;
+  showErcWarnings?: boolean;
+  showErcExclusions?: boolean;
+  showPinElectricalType?: boolean;
+}
+
+export interface InputProfileSettings {
+  centerOnZoom: boolean;
+  zoomAcceleration: boolean;
+  reverseScrollZoom: boolean;
+  autoPan: boolean;
+  horizontalPan: boolean;
+  reverseScrollPanH: boolean;
+}
+
+export interface RoutingProfileSettings {
+  mode: RoutingMode;
+  magneticPads: MagneticOption;
+  magneticTracks: MagneticOption;
+  showClearance: MagneticOption;
+}
+
+export interface AppearanceProfileSettings {
+  colorTheme: string;
+  hicontrastDimmingFactor: number;
+  customColors?: Record<string, string>;
+}
+
+export interface UiProfileSettings {
+  locale?: 'en' | 'ru';
+  layout?: {
+    leftOpen?: boolean;
+    rightOpen?: boolean;
+    leftWidth?: number;
+    rightWidth?: number;
+  };
+  libraryColumns?: Record<string, boolean>;
+}
+
+export interface UserProfileV1 {
+  schemaVersion: 1;
+  updatedAt: string; // ISO-8601
+  editors: {
+    sch: EditorProfileSettings;
+    pcb: EditorProfileSettings;
+    sym: EditorProfileSettings;
+    fp: EditorProfileSettings;
+  };
+  input: InputProfileSettings;
+  routing: RoutingProfileSettings;
+  appearance: AppearanceProfileSettings;
+  hotkeys: Record<string, string>;
+  ui: UiProfileSettings;
+}
+
+export interface ProfileImportReport {
+  importedSections: string[];
+  importedFiles: string[];
+  skippedItems: string[];
+  warnings: string[];
+}
+
+export interface ProfileProvider {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: ProfileProviderKind;
+  loadProfile(signal?: AbortSignal): Promise<UserProfileV1 | null>;
+  saveProfile(profile: UserProfileV1, signal?: AbortSignal): Promise<void>;
+  loadProjectLocalState(projectKey: string, signal?: AbortSignal): Promise<string | null>;
+  saveProjectLocalState(
+    projectKey: string,
+    prlJson: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  resetProfile?(signal?: AbortSignal): Promise<void>;
+}
+
+export interface HostProfileConfig {
+  endpoint: string;
+  headers?: Record<string, string>;
+  withCredentials?: boolean;
 }

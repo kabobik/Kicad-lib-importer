@@ -18,6 +18,7 @@ import type {
   SheetTreeNode,
   ToolDef,
   ToolId,
+  UserProfileV1,
 } from '@kicad-web-gui/protocol';
 import {
   WASM_BRIDGE_PROTOCOL_VERSION,
@@ -38,6 +39,10 @@ export interface WasmBridgeLoadRequest {
   wasmUrl: string;
   hostPageUrl: string;
   container: HTMLElement | null;
+  profileInit?: {
+    profileJson?: string;
+    configFilesJson?: string;
+  };
   signal?: AbortSignal;
 }
 
@@ -48,11 +53,21 @@ export interface WasmEngineOptions {
   wasmUrl?: string;
   hostPageUrl?: string;
   bridgeLoader?: WasmBridgeLoader;
+  initialProfile?: UserProfileV1;
+  getInitialProfile?: () => UserProfileV1 | null;
+  buildProfileConfigFiles?: (
+    profile: UserProfileV1,
+  ) => ReadonlyMap<string, string> | Record<string, string>;
+  onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
 }
 
 interface IframeHostWindow extends Window {
   KiCadWebHost?: {
-    load(wasmUrl: string, kind: EditorKind): Promise<WasmBridgeModule>;
+    load(
+      wasmUrl: string,
+      kind: EditorKind,
+      profileInit?: { profileJson?: string; configFilesJson?: string },
+    ): Promise<WasmBridgeModule>;
     dispose?(): void;
   };
 }
@@ -75,6 +90,26 @@ function defaultStatus(): EngineStatus {
     gridStepMm: 0.5,
     hint: '',
     activeTool: 'select',
+  };
+}
+
+function serializeProfileInit(
+  profile: UserProfileV1 | null | undefined,
+  buildConfigFiles?: (
+    profile: UserProfileV1,
+  ) => ReadonlyMap<string, string> | Record<string, string>,
+): { profileJson: string; configFilesJson?: string } | undefined {
+  if (!profile) return undefined;
+  const profileJson = JSON.stringify(profile);
+  if (!buildConfigFiles) {
+    return { profileJson };
+  }
+  const built = buildConfigFiles(profile);
+  const record: Record<string, string> =
+    built instanceof Map ? Object.fromEntries(built.entries()) : { ...built };
+  return {
+    profileJson,
+    configFilesJson: JSON.stringify(record),
   };
 }
 
@@ -153,7 +188,7 @@ async function defaultIframeLoader(req: WasmBridgeLoadRequest): Promise<WasmBrid
     if (!hostWin?.KiCadWebHost) {
       throw new WasmRuntimeUnavailableError('Engine host page did not expose KiCadWebHost.');
     }
-    const bridge = await hostWin.KiCadWebHost.load(wasmHref, req.kind);
+    const bridge = await hostWin.KiCadWebHost.load(wasmHref, req.kind, req.profileInit);
     return {
       bridge,
       canvasId: 'kicad-gal-canvas',
@@ -187,6 +222,13 @@ export class WasmEngineAdapter implements EngineAdapter {
   private readonly wasmUrl: string;
   private readonly hostPageUrl: string;
   private readonly loader: WasmBridgeLoader;
+  private readonly initialProfile?: UserProfileV1;
+  private readonly getInitialProfile?: () => UserProfileV1 | null;
+  private readonly buildProfileConfigFiles?: (
+    profile: UserProfileV1,
+  ) => ReadonlyMap<string, string> | Record<string, string>;
+  private readonly onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
+  private transientProjectPaths = new Set<string>();
 
   private hostHandle: WasmBridgeHostHandle | null = null;
   private bridge: WasmBridgeModule | null = null;
@@ -210,6 +252,10 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.wasmUrl = options.wasmUrl ?? 'engine/kicad_engine.js';
     this.hostPageUrl = options.hostPageUrl ?? 'engine-host.html';
     this.loader = options.bridgeLoader ?? defaultIframeLoader;
+    this.initialProfile = options.initialProfile;
+    this.getInitialProfile = options.getInitialProfile;
+    this.buildProfileConfigFiles = options.buildProfileConfigFiles;
+    this.onGridChanged = options.onGridChanged;
   }
 
   get kind(): EditorKind {
@@ -330,12 +376,16 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('busy', { busy: true, label: `Loading KiCad 10.0.8 (${entryPath})` });
 
     try {
+      const profile = this.getInitialProfile?.() ?? this.initialProfile ?? null;
+      const profileInit = serializeProfileInit(profile, this.buildProfileConfigFiles);
+
       const handle = await this.loader({
         adapterId: this.id,
         kind,
         wasmUrl: this.wasmUrl,
         hostPageUrl: this.hostPageUrl,
         container: this.mountedContainer,
+        profileInit,
         signal,
       });
 
@@ -356,12 +406,20 @@ export class WasmEngineAdapter implements EngineAdapter {
       this.syncFrameBounds();
       this.bridge.setEventHandler?.(this.handleBridgePush);
 
+      if (profileInit) {
+        this.bridge.setInitialProfile?.(profileInit.profileJson, profileInit.configFilesJson);
+      }
+
       // Hide native wxWidgets chrome immediately so only our Web GUI is visible
       this.bridge.setChromeVisible(false);
 
       // Mount full project snapshot into WASM virtual filesystem
       for (const [path, bytes] of files) {
-        this.bridge.writeFile(path, bytes);
+        if (this.transientProjectPaths.has(path) && typeof this.bridge.writeTransientFile === 'function') {
+          this.bridge.writeTransientFile(path, bytes);
+        } else {
+          this.bridge.writeFile(path, bytes);
+        }
       }
 
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
@@ -688,6 +746,11 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.bridge.setGrid(visible, stepMm);
     this.refreshCaches();
     this.emit('statusChanged', this.cachedStatus);
+    const nextStepMm =
+      typeof stepMm === 'number' && Number.isFinite(stepMm) && stepMm > 0
+        ? stepMm
+        : this.cachedStatus.gridStepMm;
+    this.onGridChanged?.(this._kind, Boolean(visible), nextStepMm);
   }
 
   getStatus(): EngineStatus {
@@ -837,5 +900,40 @@ export class WasmEngineAdapter implements EngineAdapter {
     } else {
       bridge.writeFile(path, bytes);
     }
+  }
+
+  setTransientProjectPaths(paths: ReadonlyArray<string>): void {
+    this.transientProjectPaths = new Set(paths);
+  }
+
+  async applyUserProfile(profile: UserProfileV1): Promise<void> {
+    if (!this._ready || this.disposed || !this.bridge) return;
+    this.bridge.applyUserProfile?.(JSON.stringify(profile));
+    if (this.disposed || !this.bridge) return;
+    this.refreshCaches();
+    this.emit('statusChanged', this.cachedStatus);
+    this.emit('appearanceChanged', { state: await this.getAppearance() });
+  }
+
+  getProjectLocalStateSync(): { path: string; json: string } | null {
+    if (this.disposed || !this.bridge || typeof this.bridge.getProjectLocalStateJson !== 'function') {
+      return null;
+    }
+    const raw = this.bridge.getProjectLocalStateJson();
+    if (!raw) return null;
+    const parsed = parseJson<{ path?: unknown; json?: unknown } | null>(raw, null);
+    if (!parsed || typeof parsed.path !== 'string' || typeof parsed.json !== 'string') {
+      return null;
+    }
+    try {
+      JSON.parse(parsed.json);
+    } catch {
+      return null;
+    }
+    return { path: parsed.path, json: parsed.json };
+  }
+
+  async getProjectLocalState(): Promise<{ path: string; json: string } | null> {
+    return this.getProjectLocalStateSync();
   }
 }

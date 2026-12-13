@@ -15,6 +15,7 @@ import type {
   SheetTreeNode,
   ToolDef,
   ToolId,
+  UserProfileV1,
 } from '@kicad-web-gui/protocol';
 import { MockEngineAdapter, type MockEngineOptions } from './mock-engine';
 import {
@@ -50,8 +51,14 @@ export interface WasmBridgeModule {
 
   // Virtual filesystem mounted into WASM runtime
   writeFile(path: string, bytes: Uint8Array): void;
+  writeTransientFile?(path: string, bytes: Uint8Array): void;
   readFile(path: string): Uint8Array | null;
   deleteFile(path: string): void;
+
+  // Profile & project local state
+  setInitialProfile?(profileJson: string, configFilesJson?: string): void;
+  applyUserProfile?(profileJson: string): boolean;
+  getProjectLocalStateJson?(): string | null;
 
   // Document lifecycle
   openDocument(entryPath: string, kind: EditorKind, projectManifestPath?: string): Promise<boolean>;
@@ -152,6 +159,10 @@ export function createEngineAdapter(
       wasmUrl: options.wasmUrl,
       hostPageUrl: options.hostPageUrl,
       bridgeLoader: options.bridgeLoader,
+      initialProfile: options.initialProfile,
+      getInitialProfile: options.getInitialProfile,
+      buildProfileConfigFiles: options.buildProfileConfigFiles,
+      onGridChanged: options.onGridChanged,
     });
   }
   return new MockEngineAdapter(options);

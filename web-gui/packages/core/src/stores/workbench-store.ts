@@ -12,8 +12,11 @@ import type {
   WorkspaceServices,
 } from '@kicad-web-gui/protocol';
 import { describeProject, findProjectChoices, isExplorerVisiblePath } from '../project-tree.js';
+import { computeProjectLocalStateKey } from '../profile.js';
 import { ProjectVFSImpl } from '../vfs.js';
 import { runBackgroundTask, useTaskStore } from './task-store.js';
+
+const utf8Encoder = new TextEncoder();
 
 export interface OpenProjectEntry {
   id: string;
@@ -183,6 +186,112 @@ function findWorkspaceProvider(
   providerId: string,
 ): WorkspaceProvider | undefined {
   return services?.workspaceProviders.find((p) => p.id === providerId);
+}
+
+function isValidJsonString(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    return false;
+  }
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function derivePrlPath(manifestPath: string | undefined, projectName: string): string {
+  if (manifestPath && /\.kicad_pro$/i.test(manifestPath)) {
+    return manifestPath.replace(/\.kicad_pro$/i, '.kicad_prl');
+  }
+  if (manifestPath) {
+    const slashIdx = manifestPath.lastIndexOf('/');
+    const dir = slashIdx >= 0 ? manifestPath.slice(0, slashIdx + 1) : '';
+    const base = slashIdx >= 0 ? manifestPath.slice(slashIdx + 1) : manifestPath;
+    const dotIdx = base.lastIndexOf('.');
+    const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+    if (stem) {
+      return `${dir}${stem}.kicad_prl`;
+    }
+  }
+  return `${projectName || 'project'}.kicad_prl`;
+}
+
+function hasExistingPrlFile(
+  files: ReadonlyMap<string, Uint8Array>,
+  expectedPrlPath: string,
+): boolean {
+  const expectedLower = expectedPrlPath.toLowerCase();
+  const slashIdx = expectedPrlPath.lastIndexOf('/');
+  const expectedDir = slashIdx >= 0 ? expectedPrlPath.slice(0, slashIdx + 1).toLowerCase() : '';
+  for (const path of files.keys()) {
+    const lower = path.toLowerCase();
+    if (!lower.endsWith('.kicad_prl')) {
+      continue;
+    }
+    if (lower === expectedLower || !path.includes('/')) {
+      return true;
+    }
+    if (expectedDir && lower.startsWith(expectedDir) && !lower.slice(expectedDir.length).includes('/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function persistProjectLocalStateSync(
+  project: OpenProjectEntry,
+  adapter: EngineAdapter,
+  services: WorkspaceServices | null,
+): void {
+  const profileProvider = services?.profileProvider;
+  if (!profileProvider) {
+    return;
+  }
+  let localState: { path: string; json: string } | null | undefined;
+  try {
+    localState = adapter.getProjectLocalStateSync?.();
+  } catch {
+    return;
+  }
+  if (!localState || !isValidJsonString(localState.json)) {
+    return;
+  }
+  const projectKey = computeProjectLocalStateKey(
+    project.descriptor.manifestPath,
+    project.descriptor.name,
+    project.id,
+  );
+  void profileProvider.saveProjectLocalState(projectKey, localState.json).catch(() => {});
+}
+
+async function persistProjectLocalStateAsync(
+  project: OpenProjectEntry,
+  adapter: EngineAdapter,
+  services: WorkspaceServices | null,
+): Promise<void> {
+  const profileProvider = services?.profileProvider;
+  if (!profileProvider) {
+    return;
+  }
+  let localState: { path: string; json: string } | null = null;
+  try {
+    localState = adapter.getProjectLocalStateSync?.() ?? null;
+    if (!localState && adapter.getProjectLocalState) {
+      localState = await adapter.getProjectLocalState();
+    }
+  } catch {
+    localState = null;
+  }
+  if (!localState || !isValidJsonString(localState.json)) {
+    return;
+  }
+  const projectKey = computeProjectLocalStateKey(
+    project.descriptor.manifestPath,
+    project.descriptor.name,
+    project.id,
+  );
+  void profileProvider.saveProjectLocalState(projectKey, localState.json).catch(() => {});
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
@@ -417,8 +526,32 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           label: targetTab.name,
           cancellable: true,
           run: async (signal) => {
+            const filesToBoot = project.vfs.snapshot();
+            const expectedPrlPath = derivePrlPath(
+              project.descriptor.manifestPath,
+              project.descriptor.name,
+            );
+            const profileProvider = get().services?.profileProvider;
+            if (profileProvider && !hasExistingPrlFile(filesToBoot, expectedPrlPath)) {
+              const projectKey = computeProjectLocalStateKey(
+                project.descriptor.manifestPath,
+                project.descriptor.name,
+                project.id,
+              );
+              let cachedPrl: string | null = null;
+              try {
+                cachedPrl = await profileProvider.loadProjectLocalState(projectKey, signal);
+              } catch {
+                cachedPrl = null;
+              }
+              if (isValidJsonString(cachedPrl)) {
+                filesToBoot.set(expectedPrlPath, utf8Encoder.encode(cachedPrl));
+                adapter.setTransientProjectPaths?.([expectedPrlPath]);
+              }
+            }
+
             await adapter.boot(
-              project.vfs.snapshot(),
+              filesToBoot,
               targetTab.path,
               targetTab.kind,
               project.descriptor.manifestPath,
@@ -460,6 +593,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return;
     }
 
+    const tab = state.tabs[index];
+    const project = state.projects.get(tab.projectId);
+    const closingAdapter = state.engines.get(tabId);
+    if (project && closingAdapter) {
+      persistProjectLocalStateSync(project, closingAdapter, state.services);
+    }
+
     const nextEngines = new Map(state.engines);
     disposeEngineForTab(tabId, nextEngines);
 
@@ -489,6 +629,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     const nextEngines = new Map(state.engines);
     const projectTabs = state.tabs.filter((t) => t.projectId === projectId);
+
+    // Synchronously extract and persist .kicad_prl before disposing any engine.
+    const seenEngineIds = new Set<string>();
+    for (const tab of projectTabs) {
+      const adapter = nextEngines.get(tab.id);
+      if (adapter && !seenEngineIds.has(tab.id)) {
+        seenEngineIds.add(tab.id);
+        persistProjectLocalStateSync(project, adapter, state.services);
+      }
+    }
+    for (const doc of project.documents) {
+      const adapter = nextEngines.get(doc.id);
+      if (adapter && !seenEngineIds.has(doc.id)) {
+        seenEngineIds.add(doc.id);
+        persistProjectLocalStateSync(project, adapter, state.services);
+      }
+    }
 
     // Dispose every engine belonging to this project before removing it.
     for (const tab of projectTabs) {
@@ -556,6 +713,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
 
     const deltas = await adapter.save();
+    await persistProjectLocalStateAsync(project, adapter, state.services);
     if (deltas.length > 0) {
       suppressedSyncSource.set(project.id, adapter.id);
       try {
@@ -635,6 +793,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         continue;
       }
       const deltas = await adapter.save();
+      await persistProjectLocalStateAsync(project, adapter, state.services);
       if (deltas.length > 0) {
         suppressedSyncSource.set(projectId, adapter.id);
         try {

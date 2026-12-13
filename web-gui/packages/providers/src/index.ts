@@ -11,3 +11,4 @@ export {
   SqliteDblLibraryProvider,
   type KicadDblLibraryConfig,
 } from './libraries';
+export * from './profile';

@@ -44,6 +44,7 @@ export type DialogState =
   | { kind: 'open-file' }
   | { kind: 'command-palette' }
   | { kind: 'grid-options' }
+  | { kind: 'preferences' }
   | { kind: 'shortcuts' }
   | {
       kind: 'project-choice';

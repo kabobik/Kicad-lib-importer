@@ -19,6 +19,7 @@ import type {
   SheetTreeNode,
   ToolDef,
   ToolId,
+  UserProfileV1,
 } from '@kicad-web-gui/protocol';
 import {
   createAtlasBoardScene,
@@ -52,6 +53,12 @@ export interface MockEngineOptions {
   id?: string;
   kind?: EditorKind;
   demoFallback?: boolean;
+  initialProfile?: UserProfileV1;
+  getInitialProfile?: () => UserProfileV1 | null;
+  buildProfileConfigFiles?: (
+    profile: UserProfileV1,
+  ) => ReadonlyMap<string, string> | Record<string, string>;
+  onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
 }
 
 interface HistorySnapshot {
@@ -158,6 +165,13 @@ export class MockEngineAdapter implements EngineAdapter {
 
   private listeners = new Map<keyof EngineEventMap, Set<(payload: never) => void>>();
   private renderer: MockViewportRenderer;
+  private readonly initialProfile?: UserProfileV1;
+  private readonly getInitialProfile?: () => UserProfileV1 | null;
+  private readonly buildProfileConfigFiles?: (
+    profile: UserProfileV1,
+  ) => ReadonlyMap<string, string> | Record<string, string>;
+  private readonly onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
+  private transientProjectPaths = new Set<string>();
 
   constructor(options: MockEngineOptions = {}) {
     this.id =
@@ -165,6 +179,10 @@ export class MockEngineAdapter implements EngineAdapter {
       `mock-engine-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2, 10)}`;
     this._kind = options.kind ?? 'sch';
     this.demoFallback = Boolean(options.demoFallback);
+    this.initialProfile = options.initialProfile;
+    this.getInitialProfile = options.getInitialProfile;
+    this.buildProfileConfigFiles = options.buildProfileConfigFiles;
+    this.onGridChanged = options.onGridChanged;
 
     this.renderer = new MockViewportRenderer({
       getState: () => ({
@@ -320,6 +338,26 @@ export class MockEngineAdapter implements EngineAdapter {
       }
 
       this.loadInitialScene();
+
+      const profile = this.getInitialProfile?.() ?? this.initialProfile ?? null;
+      if (profile && this.buildProfileConfigFiles) {
+        void this.buildProfileConfigFiles(profile);
+      }
+      const editorProfile = profile?.editors?.[this._kind];
+      if (editorProfile?.grid) {
+        this.gridVisible = Boolean(editorProfile.grid.visible);
+        if (
+          typeof editorProfile.grid.stepMm === 'number' &&
+          Number.isFinite(editorProfile.grid.stepMm) &&
+          editorProfile.grid.stepMm > 0
+        ) {
+          this.gridStepMm = editorProfile.grid.stepMm;
+        }
+        const gridObj = this.appearance.objects.find((o) => o.id === 'grid');
+        if (gridObj) {
+          gridObj.visible = this.gridVisible;
+        }
+      }
 
       // Default select first item if any exist (except keep empty if 0 items)
       const activeItems = this.currentModel().items;
@@ -1690,6 +1728,7 @@ export class MockEngineAdapter implements EngineAdapter {
     }
     this.emit('statusChanged', this.getStatus());
     this.renderer.schedulePaint();
+    this.onGridChanged?.(this._kind, Boolean(visible), this.gridStepMm);
   }
 
   getStatus(): EngineStatus {
@@ -1878,6 +1917,7 @@ export class MockEngineAdapter implements EngineAdapter {
   async save(): Promise<FileDelta[]> {
     const deltas: FileDelta[] = [];
     for (const filePath of [...this.modifiedFiles]) {
+      if (this.transientProjectPaths.has(filePath)) continue;
       const model = this.modelByFile.get(filePath);
       if (!model) continue;
       const baseAst = this.rawAstByFile.get(filePath) ?? null;
@@ -1966,5 +2006,65 @@ export class MockEngineAdapter implements EngineAdapter {
         }
       }
     }
+  }
+
+  setTransientProjectPaths(paths: ReadonlyArray<string>): void {
+    this.transientProjectPaths = new Set(paths);
+  }
+
+  async applyUserProfile(profile: UserProfileV1): Promise<void> {
+    if (!this._ready) return;
+    const editorProfile = profile.editors?.[this._kind];
+    if (editorProfile?.grid) {
+      this.gridVisible = Boolean(editorProfile.grid.visible);
+      if (
+        typeof editorProfile.grid.stepMm === 'number' &&
+        Number.isFinite(editorProfile.grid.stepMm) &&
+        editorProfile.grid.stepMm > 0
+      ) {
+        this.gridStepMm = editorProfile.grid.stepMm;
+      }
+      const gridObj = this.appearance.objects.find((o) => o.id === 'grid');
+      if (gridObj) {
+        gridObj.visible = this.gridVisible;
+      }
+    }
+    this.emit('statusChanged', this.getStatus());
+    this.emit('appearanceChanged', { state: this.cloneAppearance() });
+    this.renderer.schedulePaint();
+  }
+
+  getProjectLocalStateSync(): { path: string; json: string } | null {
+    const candidates = [...this.files.keys()]
+      .filter((p) => /\.kicad_prl$/i.test(p))
+      .sort();
+    if (candidates.length === 0) return null;
+    const refSource = this.projectManifestPath || this.entryPath || '';
+    const refBase = basename(refSource);
+    const stem = refBase.replace(/\.[^.]+$/, '');
+    const preferred = stem ? `${stem}.kicad_prl`.toLowerCase() : '';
+    const ordered = preferred
+      ? [
+          ...candidates.filter((p) => basename(p).toLowerCase() === preferred),
+          ...candidates.filter((p) => basename(p).toLowerCase() !== preferred),
+        ]
+      : candidates;
+    for (const filePath of ordered) {
+      const bytes = this.files.get(filePath);
+      if (!bytes) continue;
+      const text = decodeUtf8(bytes);
+      if (!text.trim()) continue;
+      try {
+        JSON.parse(text);
+      } catch {
+        continue;
+      }
+      return { path: filePath, json: text };
+    }
+    return null;
+  }
+
+  async getProjectLocalState(): Promise<{ path: string; json: string } | null> {
+    return this.getProjectLocalStateSync();
   }
 }
