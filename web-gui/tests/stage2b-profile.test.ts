@@ -629,15 +629,50 @@ describe('Stage 2B UserProfile, ProfileProvider, KiCad Importer/Mapper & Bridge'
   });
 
   describe('2. KiCad Desktop Importer (kicad-profile-importer.ts)', () => {
-    it('parses KiCad dimension strings to mm', () => {
+    it('parses KiCad dimension strings to mm (including locale commas and Cyrillic units)', () => {
       expect(parseKiCadDimensionToMm('50 mil')).toBe(1.27);
       expect(parseKiCadDimensionToMm('50mils')).toBe(1.27);
+      expect(parseKiCadDimensionToMm('50 мил')).toBe(1.27);
       expect(parseKiCadDimensionToMm('0.5 mm')).toBe(0.5);
+      expect(parseKiCadDimensionToMm('2,5')).toBe(2.5);
+      expect(parseKiCadDimensionToMm('2,50 мм')).toBe(2.5);
+      expect(parseKiCadDimensionToMm('0,625')).toBe(0.625);
       expect(parseKiCadDimensionToMm('0.1 in')).toBe(2.54);
       expect(parseKiCadDimensionToMm('0.1 inch')).toBe(2.54);
       expect(parseKiCadDimensionToMm(1.25)).toBe(1.25);
       expect(parseKiCadDimensionToMm('-5 mm')).toBeNull();
       expect(parseKiCadDimensionToMm('invalid')).toBeNull();
+    });
+
+    it('imports Russian-locale eeschema.json with comma decimals and unitless grid sizes (e.g. 2,5 mm)', () => {
+      const files = new Map<string, Uint8Array | string>([
+        [
+          'eeschema.json',
+          JSON.stringify({
+            meta: { version: 3 },
+            system: { units: 1 },
+            window: {
+              grid: {
+                show: true,
+                style: 1,
+                last_size: 1,
+                sizes: [
+                  { name: '', x: '5', y: '5' },
+                  { name: '', x: '2,5', y: '2,5' },
+                  { name: '', x: '1,25', y: '1,25' },
+                  { name: '', x: '0,625', y: '0,625' },
+                ],
+              },
+            },
+          }),
+        ],
+      ]);
+
+      const { merged } = importKiCadDesktopProfile(files);
+      expect(merged.editors.sch.units).toBe('mm');
+      expect(merged.editors.sch.grid.style).toBe('lines');
+      expect(merged.editors.sch.grid.stepMm).toBe(2.5);
+      expect(merged.editors.sch.grid.presetsMm).toEqual([0.625, 1.25, 2.5, 5]);
     });
 
     it('imports KiCad 10 config fragments, strips wx geometry & OS paths, and warns on unknown meta.version', () => {

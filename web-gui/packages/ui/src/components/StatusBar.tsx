@@ -1,7 +1,26 @@
 import React from 'react';
-import { useTaskStore, useWorkspaceStore } from '@kicad-web-gui/core';
+import type { DisplayUnits } from '@kicad-web-gui/protocol';
+import { useProfileStore, useTaskStore, useWorkspaceStore } from '@kicad-web-gui/core';
 import { Icon } from './Icons';
 import { useI18n, useWorkbench } from '../workbench-context';
+
+const UNIT_CYCLE: readonly DisplayUnits[] = ['mm', 'mil', 'in'];
+
+function mmToDisplayUnit(mm: number, units: DisplayUnits): { value: number; decimals: number } {
+  if (units === 'mil') {
+    return { value: mm / 0.0254, decimals: 1 };
+  }
+  if (units === 'in') {
+    return { value: mm / 25.4, decimals: 4 };
+  }
+  return { value: mm, decimals: 2 };
+}
+
+function unitLabel(units: DisplayUnits, locale: string): string {
+  if (units === 'mm') return locale === 'ru' ? 'мм' : 'mm';
+  if (units === 'mil') return locale === 'ru' ? 'мил' : 'mil';
+  return locale === 'ru' ? 'дюйм' : 'in';
+}
 
 export const StatusBar: React.FC = () => {
   const { locale, toggleLocale, t, fmtNum } = useI18n();
@@ -15,9 +34,24 @@ export const StatusBar: React.FC = () => {
   const notices = useTaskStore((s) => s.notices);
   const cancelTask = useTaskStore((s) => s.cancelTask);
   const dismissNotice = useTaskStore((s) => s.dismissNotice);
+  const profile = useProfileStore((s) => s.profile);
+  const updateProfile = useProfileStore((s) => s.updateProfile);
 
   const activeProject = activeTab ? projects.get(activeTab.projectId) : null;
   const projectName = activeProject?.descriptor.name ?? t('statusBar.workspace');
+  const activeUnits: DisplayUnits = activeTab ? profile.editors[activeTab.kind].units : 'mm';
+  const activeUnitText = unitLabel(activeUnits, locale);
+
+  const cycleUnits = () => {
+    if (!activeTab) return;
+    const idx = UNIT_CYCLE.indexOf(activeUnits);
+    const nextUnits = UNIT_CYCLE[(idx + 1) % UNIT_CYCLE.length];
+    updateProfile({
+      editors: {
+        [activeTab.kind]: { units: nextUnits },
+      } as Partial<typeof profile.editors>,
+    });
+  };
 
   const isDirty = activeTab
     ? Boolean(
@@ -81,9 +115,16 @@ export const StatusBar: React.FC = () => {
 
         {activeEngine && coords && (
           <span className="coordinates" id="coordinates">
-            {t('statusBar.coordinates', {
-              x: fmtNum(coords.x, 2),
-              y: fmtNum(coords.y, 2),
+            {t('statusBar.coordinatesUnits', {
+              x: fmtNum(
+                mmToDisplayUnit(coords.x, activeUnits).value,
+                mmToDisplayUnit(coords.x, activeUnits).decimals,
+              ),
+              y: fmtNum(
+                mmToDisplayUnit(coords.y, activeUnits).value,
+                mmToDisplayUnit(coords.y, activeUnits).decimals,
+              ),
+              unit: activeUnitText,
             })}
           </span>
         )}
@@ -95,7 +136,28 @@ export const StatusBar: React.FC = () => {
             onClick={() => setDialog({ kind: 'grid-options' })}
           >
             <Icon name="grid" />
-            <span>{t('statusBar.gridStep', { step: fmtNum(gridStep, 2) })}</span>
+            <span>
+              {t('statusBar.gridStepUnits', {
+                step: fmtNum(
+                  mmToDisplayUnit(gridStep, activeUnits).value,
+                  mmToDisplayUnit(gridStep, activeUnits).decimals,
+                ),
+                unit: activeUnitText,
+              })}
+            </span>
+          </button>
+        )}
+
+        {activeTab && (
+          <button
+            id="units-status"
+            type="button"
+            className="locale-toggle"
+            title={t('statusBar.units')}
+            aria-label={t('statusBar.units')}
+            onClick={cycleUnits}
+          >
+            {activeUnitText}
           </button>
         )}
 

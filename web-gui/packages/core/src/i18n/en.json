@@ -236,11 +236,14 @@
     "unsavedChanges": "Unsaved changes",
     "saving": "Saving…",
     "gridStep": "Grid {step} mm",
+    "gridStepUnits": "Grid {step} {unit}",
     "cancelTask": "Cancel",
     "language": "Language",
     "switchToRu": "RU",
     "switchToEn": "EN",
     "coordinates": "X {x}   Y {y} mm",
+    "coordinatesUnits": "X {x}   Y {y} {unit}",
+    "units": "Display units",
     "activeTool": "Tool"
   },
   "dialogs": {

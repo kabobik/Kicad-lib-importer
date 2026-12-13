@@ -26,8 +26,22 @@ const EXPECTED_META_VERSIONS: Record<string, number> = {
   'fpedit.json': 5,
 };
 
-const DIMENSION_RE = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(mm|mils?|in(?:ch(?:es)?)?)?\s*$/i;
+const DIMENSION_RE =
+  /^\s*([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?)\s*(mm|мм|mils?|милс?|in(?:ch(?:es)?)?|дюйм(?:а|ов)?|"|u?m|µm|μm|мкм)?(?:\s*\([^)]*\))?\s*$/iu;
 const COLOR_STRING_RE = /^(?:#[0-9a-f]{3,8}|rgba?\(\s*[\d.,\s%]+\))$/i;
+
+const KICAD_DEFAULT_GRID_PRESETS_MM: Record<'sch' | 'sym' | 'pcb' | 'fp', readonly number[]> = {
+  sch: [2.54, 1.27, 0.635, 0.254],
+  sym: [2.54, 1.27, 0.635, 0.254],
+  pcb: [
+    25.4, 12.7, 6.35, 2.54, 1.27, 0.635, 0.508, 0.254, 0.127, 0.0508, 0.0254,
+    5, 2.5, 1, 0.5, 0.25, 0.2, 0.1, 0.05, 0.025, 0.01,
+  ],
+  fp: [
+    25.4, 12.7, 6.35, 2.54, 1.27, 0.635, 0.508, 0.254, 0.127, 0.0508, 0.0254,
+    5, 2.5, 1, 0.5, 0.25, 0.2, 0.1, 0.05, 0.025, 0.01,
+  ],
+};
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -41,27 +55,46 @@ function roundClean(value: number): number {
   return Math.round(value * 1e9) / 1e9;
 }
 
-export function parseKiCadDimensionToMm(raw: unknown): number | null {
+export function parseKiCadDimensionToMm(
+  raw: unknown,
+  defaultUnit: DisplayUnits = 'mm',
+): number | null {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0 ? roundClean(raw) : null;
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    if (defaultUnit === 'mil') return roundClean(raw * 0.0254);
+    if (defaultUnit === 'in') return roundClean(raw * 25.4);
+    return roundClean(raw);
   }
   if (typeof raw !== 'string') {
     return null;
   }
-  const match = DIMENSION_RE.exec(raw);
+  const normalized = raw.replace(/[\u00a0\u202f]/g, ' ').trim();
+  if (!normalized) {
+    return null;
+  }
+  const match = DIMENSION_RE.exec(normalized);
   if (!match) {
     return null;
   }
-  const numeric = Number(match[1]);
+  const numeric = Number(match[1].replace(',', '.'));
   if (!Number.isFinite(numeric) || numeric <= 0) {
     return null;
   }
-  const unit = (match[2] ?? 'mm').toLowerCase();
-  if (unit === 'mil' || unit === 'mils') {
+  const unit = (match[2] ?? defaultUnit).toLowerCase();
+  if (unit === 'mil' || unit === 'mils' || unit === 'мил' || unit === 'милс') {
     return roundClean(numeric * 0.0254);
   }
-  if (unit === 'in' || unit === 'inch' || unit === 'inches') {
+  if (
+    unit === 'in' ||
+    unit === 'inch' ||
+    unit === 'inches' ||
+    unit === '"' ||
+    unit.startsWith('дюйм')
+  ) {
     return roundClean(numeric * 25.4);
+  }
+  if (unit === 'um' || unit === 'µm' || unit === 'μm' || unit === 'мкм') {
+    return roundClean(numeric * 0.001);
   }
   return roundClean(numeric);
 }
@@ -179,13 +212,16 @@ function recordSkippedWxAndSystemKeys(
 
 function extractCommonEditorSettings(
   json: Record<string, unknown>,
+  editorKind: 'sch' | 'sym' | 'pcb' | 'fp',
 ): DeepPartial<EditorProfileSettings> {
   const patch: DeepPartial<EditorProfileSettings> = {};
+  let defaultUnit: DisplayUnits = 'mm';
 
   if (isPlainObject(json.system)) {
     const units = mapUnits(json.system.units);
     if (units) {
       patch.units = units;
+      defaultUnit = units;
     }
   }
 
@@ -219,27 +255,46 @@ function extractCommonEditorSettings(
         gridPatch.overridesEnabled = gridRaw.overrides_enabled;
       }
 
-      if (Array.isArray(gridRaw.sizes)) {
-        const parsedByIndex: Array<number | null> = gridRaw.sizes.map((entry) => {
+      let parsedByIndex: Array<number | null> = [];
+      if (Array.isArray(gridRaw.sizes) && gridRaw.sizes.length > 0) {
+        parsedByIndex = gridRaw.sizes.map((entry) => {
           if (isPlainObject(entry)) {
-            return parseKiCadDimensionToMm(entry.x ?? entry.name);
+            return (
+              parseKiCadDimensionToMm(entry.x, defaultUnit) ??
+              parseKiCadDimensionToMm(entry.y, defaultUnit) ??
+              parseKiCadDimensionToMm(entry.name, defaultUnit)
+            );
           }
-          return parseKiCadDimensionToMm(entry);
+          return parseKiCadDimensionToMm(entry, defaultUnit);
         });
         const presets = parsedByIndex.filter((v): v is number => v !== null);
         if (presets.length > 0) {
           gridPatch.presetsMm = presets;
         }
-        if (
-          typeof gridRaw.last_size === 'number' &&
-          Number.isInteger(gridRaw.last_size) &&
-          gridRaw.last_size >= 0 &&
-          gridRaw.last_size < parsedByIndex.length
-        ) {
+      } else {
+        parsedByIndex = [...KICAD_DEFAULT_GRID_PRESETS_MM[editorKind]];
+      }
+
+      if (typeof gridRaw.last_size === 'number' && Number.isInteger(gridRaw.last_size)) {
+        if (gridRaw.last_size >= 0 && gridRaw.last_size < parsedByIndex.length) {
           const selected = parsedByIndex[gridRaw.last_size];
           if (selected !== null) {
             gridPatch.stepMm = selected;
           }
+        } else {
+          const userGrid =
+            parseKiCadDimensionToMm(gridRaw.user_grid_x, defaultUnit) ??
+            parseKiCadDimensionToMm(gridRaw.user_grid_y, defaultUnit);
+          if (userGrid !== null) {
+            gridPatch.stepMm = userGrid;
+          }
+        }
+      } else if (gridPatch.stepMm === undefined) {
+        const userGrid =
+          parseKiCadDimensionToMm(gridRaw.user_grid_x, defaultUnit) ??
+          parseKiCadDimensionToMm(gridRaw.user_grid_y, defaultUnit);
+        if (userGrid !== null) {
+          gridPatch.stepMm = userGrid;
         }
       }
 
@@ -424,7 +479,7 @@ export function importKiCadDesktopProfile(
     report.importedFiles.push('eeschema.json');
     recordSkippedWxAndSystemKeys('eeschema.json', eeschemaJson, report.skippedItems);
 
-    const schPatch = extractCommonEditorSettings(eeschemaJson);
+    const schPatch = extractCommonEditorSettings(eeschemaJson, 'sch');
     if (isPlainObject(eeschemaJson.appearance)) {
       const app = eeschemaJson.appearance;
       if (typeof app.show_hidden_pins === 'boolean') schPatch.showHiddenPins = app.show_hidden_pins;
@@ -462,7 +517,7 @@ export function importKiCadDesktopProfile(
     report.importedFiles.push('pcbnew.json');
     recordSkippedWxAndSystemKeys('pcbnew.json', pcbnewJson, report.skippedItems);
 
-    const pcbPatch = extractCommonEditorSettings(pcbnewJson);
+    const pcbPatch = extractCommonEditorSettings(pcbnewJson, 'pcb');
     const routingPatch: Partial<UserProfileV1['routing']> = {
       ...(profilePatch.routing as Partial<UserProfileV1['routing']> | undefined),
     };
@@ -539,7 +594,7 @@ export function importKiCadDesktopProfile(
     report.importedFiles.push('symbol_editor.json');
     recordSkippedWxAndSystemKeys('symbol_editor.json', symJson, report.skippedItems);
 
-    const symPatch = extractCommonEditorSettings(symJson);
+    const symPatch = extractCommonEditorSettings(symJson, 'sym');
     if (typeof symJson.show_pin_electrical_type === 'boolean') {
       symPatch.showPinElectricalType = symJson.show_pin_electrical_type;
     }
@@ -575,7 +630,7 @@ export function importKiCadDesktopProfile(
     report.importedFiles.push('fpedit.json');
     recordSkippedWxAndSystemKeys('fpedit.json', fpJson, report.skippedItems);
 
-    const fpPatch = extractCommonEditorSettings(fpJson);
+    const fpPatch = extractCommonEditorSettings(fpJson, 'fp');
     if (isPlainObject(fpJson.editing) && !profilePatch.routing?.magneticPads) {
       const magneticPads = mapMagneticOption(fpJson.editing.magnetic_pads);
       if (magneticPads) {

@@ -236,11 +236,14 @@
     "unsavedChanges": "Есть изменения",
     "saving": "Сохранение…",
     "gridStep": "Сетка {step} мм",
+    "gridStepUnits": "Сетка {step} {unit}",
     "cancelTask": "Отмена",
     "language": "Язык",
     "switchToRu": "RU",
     "switchToEn": "EN",
     "coordinates": "X {x}   Y {y} мм",
+    "coordinatesUnits": "X {x}   Y {y} {unit}",
+    "units": "Единицы измерения",
     "activeTool": "Инструмент"
   },
   "dialogs": {
