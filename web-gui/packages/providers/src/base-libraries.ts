@@ -35,6 +35,7 @@ import {
   queryKicadDblDatabase,
   type ParsedKicadDblConfig,
 } from './sqlite-dbl-engine.js';
+import { DblBridgeError, queryRemoteDblViaBridge } from './dbl-bridge-client.js';
 import {
   fetchHttpLibraryCatalog,
   parseKicadHttplibConfig,
@@ -139,6 +140,7 @@ export interface BaseLibraryRegistryOptions {
   cache?: IndexedDbLibraryCache;
   standardProvider?: StandardLibraryProvider;
   getProjectFiles?: () => ReadonlyMap<string, Uint8Array> | undefined;
+  dblBridgeUrl?: string;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -1119,13 +1121,19 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
   private readonly globalSexprs = new Map<string, string>();
 
   private lastImportSummary: LibraryImportSummary | null = null;
+  private dblBridgeUrl?: string;
 
   constructor(options?: BaseLibraryRegistryOptions) {
     this.cache = options?.cache ?? new IndexedDbLibraryCache();
     this.standardProvider = options?.standardProvider ?? new StandardLibraryProvider();
+    this.dblBridgeUrl = options?.dblBridgeUrl;
     if (options?.getProjectFiles) {
       this.syncProjectFiles(options.getProjectFiles());
     }
+  }
+
+  setDblBridgeUrl(url?: string): void {
+    this.dblBridgeUrl = url;
   }
 
   private notify(): void {
@@ -1592,6 +1600,7 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
   ): LibrarySourceStatus {
     if (!enabled) return 'disabled';
     if (prevStatus === 'needs_db') return 'needs_db';
+    if (prevStatus === 'needs_bridge') return 'needs_bridge';
     if (prevStatus === 'missing_local') return 'missing_local';
     if (prevStatus === 'error') return 'error';
     if (prevStatus === 'needs_reconnect' && entryCount === 0) return 'needs_reconnect';
@@ -1655,9 +1664,11 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
             ? 'disabled'
             : profSrc.status === 'needs_db'
               ? 'needs_db'
-              : profSrc.status === 'missing_local'
-                ? 'missing_local'
-                : 'needs_reconnect';
+              : profSrc.status === 'needs_bridge'
+                ? 'needs_bridge'
+                : profSrc.status === 'missing_local'
+                  ? 'missing_local'
+                  : 'needs_reconnect';
           const uncached: LibrarySourceConfig = {
             ...cloneSourceConfig(profSrc),
             scope: 'global',
@@ -2012,6 +2023,16 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       return null;
     }
     const current = this.globalSources[idx];
+    if (
+      current.format === 'postgres_dbl' ||
+      current.format === 'mysql_dbl' ||
+      current.format === 'odbc_dbl'
+    ) {
+      throw new Error(
+        `Cannot attach a local .sqlite file to remote database library "${current.name}" (${current.format}). Re-index via DB bridge instead.`,
+      );
+    }
+
     const files = normalizeFileArray(filesInput);
     const sqliteFile = files.find((f) => isSqliteFilename(f.name));
     if (!sqliteFile) {
@@ -2020,17 +2041,25 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       );
     }
 
+    const rawDbl = await this.cache.getBlob<unknown>(`${sourceId}::dbl`);
+    const dblText = typeof rawDbl === 'string' ? rawDbl : null;
+    let parsedDblConfig: ParsedKicadDblConfig | null = null;
+    if (dblText) {
+      parsedDblConfig = parseKicadDblConfig(dblText);
+      if (parsedDblConfig.driverKind !== 'sqlite') {
+        throw new Error(
+          `Cannot attach a local .sqlite file to remote database library "${current.name}" (${parsedDblConfig.driverKind}). Re-index via DB bridge instead.`,
+        );
+      }
+    }
+
     const sqliteBytes = await readFileBytes(sqliteFile);
     await this.cache.putBlob(`${sourceId}::sqlite`, sqliteBytes);
 
-    const rawDbl = await this.cache.getBlob<unknown>(`${sourceId}::dbl`);
-    const dblText = typeof rawDbl === 'string' ? rawDbl : null;
-
     let entries: IndexedLibraryEntry[];
     let nextFormat: LibrarySourceFormat = current.format ?? 'sqlite_dbl';
-    if (dblText) {
-      const dblConfig = parseKicadDblConfig(dblText);
-      entries = await queryKicadDblDatabase(sqliteBytes, dblConfig, {
+    if (parsedDblConfig) {
+      entries = await queryKicadDblDatabase(sqliteBytes, parsedDblConfig, {
         sourceId,
         sourceName: current.name,
         scope: 'global',
@@ -2538,6 +2567,109 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       return;
     }
 
+    let parsedDbl: ParsedKicadDblConfig | null = null;
+    if (dblText) {
+      try {
+        parsedDbl = parseKicadDblConfig(dblText);
+      } catch (err) {
+        const failed: LibrarySourceConfig = {
+          ...current,
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+          updatedAt: new Date().toISOString(),
+        };
+        this.globalSources[idx] = failed;
+        await this.cache.putSource(failed);
+        this.notify();
+        return;
+      }
+
+      if (parsedDbl.driverKind === 'postgres' || parsedDbl.driverKind === 'mysql') {
+        const format: LibrarySourceFormat =
+          parsedDbl.driverKind === 'postgres' ? 'postgres_dbl' : 'mysql_dbl';
+        this.globalSources[idx] = {
+          ...current,
+          format,
+          location: parsedDbl.safeLocation,
+          hasCredentials: parsedDbl.hasCredentials,
+          status: 'indexing',
+          error: undefined,
+        };
+        this.notify();
+
+        try {
+          const result = await queryRemoteDblViaBridge(parsedDbl, parsedDbl.connectionString, {
+            sourceId: id,
+            sourceName: current.name,
+            scope: 'global',
+            bridgeUrl: this.dblBridgeUrl,
+          });
+          const updated: LibrarySourceConfig = {
+            ...current,
+            format,
+            location: parsedDbl.safeLocation,
+            hasCredentials: parsedDbl.hasCredentials,
+            ...(parsedDbl.description ? { description: parsedDbl.description } : {}),
+            itemCount: result.entries.length,
+            status: current.enabled ? 'ready' : 'disabled',
+            error: undefined,
+            updatedAt: new Date().toISOString(),
+          };
+          await this.commitGlobalSource(updated, result.entries, []);
+        } catch (err) {
+          if (err instanceof DblBridgeError && err.code === 'BRIDGE_UNAVAILABLE') {
+            const needsBridge: LibrarySourceConfig = {
+              ...current,
+              format,
+              location: parsedDbl.safeLocation,
+              hasCredentials: parsedDbl.hasCredentials,
+              ...(parsedDbl.description ? { description: parsedDbl.description } : {}),
+              itemCount: 0,
+              status: current.enabled ? 'needs_bridge' : 'disabled',
+              error: `DB bridge (/api/dbl) is unavailable (${err.message}). ${parsedDbl.libraries.length} table(s) configured.`,
+              updatedAt: new Date().toISOString(),
+            };
+            await this.commitGlobalSource(needsBridge, [], []);
+          } else {
+            const failed: LibrarySourceConfig = {
+              ...current,
+              format,
+              location: parsedDbl.safeLocation,
+              hasCredentials: parsedDbl.hasCredentials,
+              itemCount: 0,
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
+              updatedAt: new Date().toISOString(),
+            };
+            const latestIdx = this.globalSources.findIndex((s) => s.id === id);
+            if (latestIdx >= 0) {
+              this.globalSources[latestIdx] = failed;
+            }
+            await this.cache.putSource(failed);
+          }
+        }
+        this.notify();
+        return;
+      }
+
+      if (parsedDbl.driverKind === 'odbc_other') {
+        const odbcSource: LibrarySourceConfig = {
+          ...current,
+          format: 'odbc_dbl',
+          location: parsedDbl.safeLocation,
+          hasCredentials: parsedDbl.hasCredentials,
+          ...(parsedDbl.description ? { description: parsedDbl.description } : {}),
+          itemCount: 0,
+          status: current.enabled ? 'needs_bridge' : 'disabled',
+          error: `Unsupported remote ODBC driver in .kicad_dbl (PostgreSQL/MySQL only). ${parsedDbl.libraries.length} table(s) configured.`,
+          updatedAt: new Date().toISOString(),
+        };
+        await this.commitGlobalSource(odbcSource, [], []);
+        this.notify();
+        return;
+      }
+    }
+
     if (!sqliteBytes && dblText) {
       const needsDb: LibrarySourceConfig = {
         ...current,
@@ -2551,8 +2683,8 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
     }
 
     try {
-      const entries = dblText
-        ? await queryKicadDblDatabase(sqliteBytes!, parseKicadDblConfig(dblText), {
+      const entries = parsedDbl
+        ? await queryKicadDblDatabase(sqliteBytes!, parsedDbl, {
             sourceId: id,
             sourceName: current.name,
             scope: 'global',
@@ -3251,6 +3383,110 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         continue;
       }
 
+      if (dblConfig.driverKind === 'postgres' || dblConfig.driverKind === 'mysql') {
+        const format: LibrarySourceFormat =
+          dblConfig.driverKind === 'postgres' ? 'postgres_dbl' : 'mysql_dbl';
+        try {
+          const result = await queryRemoteDblViaBridge(dblConfig, dblConfig.connectionString, {
+            sourceId,
+            sourceName,
+            scope: 'global',
+            bridgeUrl: this.dblBridgeUrl,
+          });
+          const readySource: LibrarySourceConfig = {
+            id: sourceId,
+            name: sourceName,
+            kind: 'sqlite_dbl',
+            format,
+            scope: 'global',
+            enabled: true,
+            location: dblConfig.safeLocation,
+            hasCredentials: dblConfig.hasCredentials,
+            ...(dblConfig.description ? { description: dblConfig.description } : {}),
+            itemCount: result.entries.length,
+            updatedAt: nowIso,
+            status: 'ready',
+          };
+          await this.commitGlobalSource(readySource, result.entries, []);
+          await persistHandleForPath(sourceId, dblPath);
+          addedSources.push(readySource);
+          for (const w of result.warnings) {
+            warnings.push(`${sourceName}: ${w}`);
+          }
+        } catch (err) {
+          if (err instanceof DblBridgeError && err.code === 'BRIDGE_UNAVAILABLE') {
+            const needsBridgeSource: LibrarySourceConfig = {
+              id: sourceId,
+              name: sourceName,
+              kind: 'sqlite_dbl',
+              format,
+              scope: 'global',
+              enabled: true,
+              location: dblConfig.safeLocation,
+              hasCredentials: dblConfig.hasCredentials,
+              ...(dblConfig.description ? { description: dblConfig.description } : {}),
+              itemCount: 0,
+              updatedAt: nowIso,
+              status: 'needs_bridge',
+              error: `DB bridge (/api/dbl) is unavailable (${err.message}). ${dblConfig.libraries.length} table(s) detected in ${basenameOf(dblPath)}.`,
+            };
+            await this.commitGlobalSource(needsBridgeSource, [], []);
+            await persistHandleForPath(sourceId, dblPath);
+            addedSources.push(needsBridgeSource);
+            warnings.push(
+              `${sourceName}: DB bridge unavailable (${dblConfig.libraries.length} table(s) detected).`,
+            );
+          } else {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const failedSource: LibrarySourceConfig = {
+              id: sourceId,
+              name: sourceName,
+              kind: 'sqlite_dbl',
+              format,
+              scope: 'global',
+              enabled: true,
+              location: dblConfig.safeLocation,
+              hasCredentials: dblConfig.hasCredentials,
+              ...(dblConfig.description ? { description: dblConfig.description } : {}),
+              itemCount: 0,
+              updatedAt: nowIso,
+              status: 'error',
+              error: errMsg,
+            };
+            await this.commitGlobalSource(failedSource, [], []);
+            await persistHandleForPath(sourceId, dblPath);
+            addedSources.push(failedSource);
+            warnings.push(`${sourceName}: ${errMsg}`);
+          }
+        }
+        continue;
+      }
+
+      if (dblConfig.driverKind === 'odbc_other') {
+        const odbcSource: LibrarySourceConfig = {
+          id: sourceId,
+          name: sourceName,
+          kind: 'sqlite_dbl',
+          format: 'odbc_dbl',
+          scope: 'global',
+          enabled: true,
+          location: dblConfig.safeLocation,
+          hasCredentials: dblConfig.hasCredentials,
+          ...(dblConfig.description ? { description: dblConfig.description } : {}),
+          itemCount: 0,
+          updatedAt: nowIso,
+          status: 'needs_bridge',
+          error: `Unsupported remote ODBC driver in ${basenameOf(dblPath)} (PostgreSQL/MySQL only). ${dblConfig.libraries.length} table(s) detected.`,
+        };
+        await this.commitGlobalSource(odbcSource, [], []);
+        await persistHandleForPath(sourceId, dblPath);
+        addedSources.push(odbcSource);
+        warnings.push(
+          `${sourceName}: unsupported remote ODBC driver (${dblConfig.libraries.length} table(s) detected).`,
+        );
+        continue;
+      }
+
       const matchedSqPath = pickMatchingSqlite(dblPath, dblConfig);
       if (!matchedSqPath) {
         const needsDbSource: LibrarySourceConfig = {
@@ -3763,6 +3999,8 @@ function classifyEntryKindLabel(
 ): string {
   if (entry.itemKind === 'symbol') return 'Symbols';
   if (entry.itemKind === 'footprint') return 'Footprints';
+  if (source?.format === 'postgres_dbl') return 'PostgreSQL DB';
+  if (source?.format === 'mysql_dbl') return 'MySQL DB';
   if (source?.kind === 'sqlite_dbl') return 'SQLite DB';
   if (source?.kind === 'http') return 'HTTP';
   return 'Components';
@@ -3773,7 +4011,7 @@ function extractEntryFolderGroup(
   source?: LibrarySourceConfig,
 ): string {
   const raw = (source?.location ?? entry.path ?? '').replaceAll('\\', '/').trim();
-  if (!raw || /^https?:\/\//i.test(raw)) {
+  if (!raw || /^(?:https?|postgresql|mysql|odbc):\/\//i.test(raw)) {
     return source?.name || entry.libraryName || 'Root';
   }
   const parts = raw.split('/').filter(Boolean);

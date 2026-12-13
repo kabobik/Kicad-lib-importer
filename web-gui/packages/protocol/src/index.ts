@@ -403,6 +403,9 @@ export type LibrarySourceFormat =
   | 'kicad_mod'
   | 'sqlite_dbl'
   | 'sqlite_auto'
+  | 'postgres_dbl'
+  | 'mysql_dbl'
+  | 'odbc_dbl'
   | 'http'
   | 'httplib'
   | 'sym_lib_table'
@@ -415,6 +418,7 @@ export type LibrarySourceStatus =
   | 'ready'
   | 'needs_reconnect'
   | 'needs_db'
+  | 'needs_bridge'
   | 'missing_local'
   | 'indexing'
   | 'error'
@@ -435,6 +439,7 @@ export interface LibrarySourceConfig {
   error?: string;
   readonly?: boolean;
   hasToken?: boolean;
+  hasCredentials?: boolean;
   embedded?: boolean;
 }
 
@@ -557,6 +562,7 @@ export interface LibraryProvider {
 
 export interface HostConfig {
   appName?: string;             // Optional branding override; default standalone = "KiCad"
+  dblBridgeUrl?: string;        // Optional override (e.g. "/api/dbl"); defaults to "/api/dbl"
   engine?: {
     mode?: 'auto' | 'wasm' | 'mock';
     wasmUrl?: string;           // Same-origin relative path, e.g. "engine/kicad_engine.js"
@@ -720,4 +726,41 @@ export interface HostProfileConfig {
   endpoint: string;
   headers?: Record<string, string>;
   withCredentials?: boolean;
+}
+
+// ============================================================================
+// 4.8 DBL Bridge Wire Protocol (PostgreSQL / MySQL Sidecar)
+// ============================================================================
+
+export interface DblBridgeLibraryQuerySpec {
+  name: string;
+  table: string;
+  key?: string;
+  symbols?: string;
+  footprints?: string;
+  fields?: Array<{ column: string; name?: string }>;
+  properties?: Record<string, string>;
+}
+
+export interface DblBridgeQueryRequest {
+  connectionString: string;
+  libraries: DblBridgeLibraryQuerySpec[];
+  limitPerTable?: number;
+}
+
+export interface DblBridgeTableResult {
+  name: string;
+  table: string;
+  rowCount: number;
+  rows: Array<Record<string, unknown>>;
+}
+
+export interface DblBridgeQueryResponse {
+  ok: true;
+  driver: 'postgres' | 'mysql';
+  host: string;
+  port: number;
+  database: string;
+  tables: DblBridgeTableResult[];
+  warnings: string[];
 }

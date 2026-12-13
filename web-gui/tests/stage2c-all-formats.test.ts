@@ -338,6 +338,19 @@ describe('Stage 2C: All Library Formats, Real SQLite (sql.js), HTTP v1, ZIP, Leg
       expect(extractDatabaseFilename('Data Source="./db/company.db";Version=3')).toBe('company.db');
       expect(extractDatabaseFilename('catalog.sqlite3')).toBe('catalog.sqlite3');
       expect(extractDatabaseFilename('')).toBeNull();
+      expect(
+        extractDatabaseFilename(
+          'Driver={PostgreSQL Unicode};Server=db.example.internal;Port=54320;Database=altium_components;Uid=kicad_ro;Pwd=Secret!;',
+        ),
+      ).toBeNull();
+      expect(
+        extractDatabaseFilename(
+          'Driver={MySQL ODBC 8.0 Unicode Driver};Server=mysql.internal;Port=3306;Database=parts;',
+        ),
+      ).toBeNull();
+      expect(
+        extractDatabaseFilename('Driver={ODBC Driver 18 for SQL Server};Server=mssql.internal;Database=parts;'),
+      ).toBeNull();
 
       expect(quoteSqlIdent('resistors')).toBe('"resistors"');
       expect(quoteSqlIdent('my"table')).toBe('"my""table"');

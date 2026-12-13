@@ -7,6 +7,8 @@ import type { IndexedLibraryEntry } from './base-libraries.js';
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const utf8Decoder = new TextDecoder();
 
+export type KicadDblDriverKind = 'sqlite' | 'postgres' | 'mysql' | 'odbc_other';
+
 export interface KicadDblFieldSpec {
   column: string;
   name: string;
@@ -28,6 +30,14 @@ export interface ParsedKicadDblConfig {
   name: string;
   description: string;
   connectionString: string;
+  driverKind: KicadDblDriverKind;
+  safeLocation: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  hasCredentials: boolean;
+  tableNames: string[];
+  expectedDbFilename: string | null;
   databaseFilename?: string;
   libraries: KicadDblLibrarySpec[];
 }
@@ -37,6 +47,20 @@ export interface SqliteQueryParams {
   sourceName: string;
   scope: LibrarySourceScope;
   path?: string;
+}
+
+export interface MapKicadDblRowsParams {
+  library: KicadDblLibrarySpec;
+  tableName: string;
+  idLibraryName?: string;
+  rows: ReadonlyArray<Record<string, unknown>>;
+  sourceId: string;
+  sourceName: string;
+  scope: LibrarySourceScope;
+  fallbackLibraryName?: string;
+  path?: string;
+  idPrefix?: 'SQLite' | 'DBL';
+  includeLibraryNameInId?: boolean;
 }
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
@@ -123,7 +147,24 @@ function sqlValueToString(val: SqlValue | undefined): string {
   return String(val);
 }
 
-function inferRefPrefix(fields: Record<string, string>, symbolLibId?: string): string {
+function dblValueToString(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (val instanceof Uint8Array) return utf8Decoder.decode(val);
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? '' : val.toISOString();
+  if (typeof val === 'object') {
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+  return String(val);
+}
+
+export function inferDblRefPrefix(fields: Record<string, string>, symbolLibId?: string): string {
   const explicit = (fields.Reference ?? fields.RefPrefix ?? fields.ref_prefix ?? '').trim();
   if (explicit) {
     return explicit.replace(/\?+$/, '') || 'U';
@@ -146,24 +187,365 @@ function inferRefPrefix(fields: Record<string, string>, symbolLibId?: string): s
   return 'U';
 }
 
+interface ParsedConnectionInfo {
+  driverKind: KicadDblDriverKind;
+  safeLocation: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  hasCredentials: boolean;
+  databaseFilename?: string;
+}
+
+function splitOdbcSegments(connStr: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let braceDepth = 0;
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < connStr.length; i += 1) {
+    const ch = connStr[i];
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (braceDepth > 0) {
+      current += ch;
+      if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth -= 1;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth = 1;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ';') {
+      if (current.trim()) {
+        parts.push(current.trim());
+      }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.trim()) {
+    parts.push(current.trim());
+  }
+  return parts;
+}
+
+function unwrapOdbcValue(rawVal: string): string {
+  const trimmed = rawVal.trim();
+  if (trimmed.length >= 2) {
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      return trimmed.slice(1, -1).trim();
+    }
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+  }
+  return trimmed;
+}
+
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseServerHostPort(rawServer: string): { host?: string; port?: number } {
+  const val = rawServer.trim();
+  if (!val) return {};
+
+  const commaIdx = val.lastIndexOf(',');
+  if (commaIdx > 0) {
+    const maybePort = val.slice(commaIdx + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      const p = Number(maybePort);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) {
+        const hostPart = val.slice(0, commaIdx).trim().replace(/^\[|\]$/g, '');
+        return { ...(hostPart ? { host: hostPart } : {}), port: p };
+      }
+    }
+  }
+
+  const bracketPortMatch = /^\[([^\]]+)\]:(\d+)$/.exec(val);
+  if (bracketPortMatch) {
+    const p = Number(bracketPortMatch[2]);
+    if (Number.isInteger(p) && p > 0 && p <= 65535) {
+      return { host: bracketPortMatch[1], port: p };
+    }
+  }
+
+  const bracketOnlyMatch = /^\[([^\]]+)\]$/.exec(val);
+  if (bracketOnlyMatch) {
+    return { host: bracketOnlyMatch[1] };
+  }
+
+  const firstColon = val.indexOf(':');
+  if (firstColon > 0 && val.indexOf(':', firstColon + 1) === -1) {
+    const maybePort = val.slice(firstColon + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      const p = Number(maybePort);
+      if (Number.isInteger(p) && p > 0 && p <= 65535) {
+        return { host: val.slice(0, firstColon).trim(), port: p };
+      }
+    }
+  }
+
+  return { host: val };
+}
+
+function buildRemoteSafeLocation(
+  scheme: 'postgresql' | 'mysql' | 'odbc',
+  hostOrDsn: string,
+  port?: number,
+  database?: string,
+): string {
+  const hostPart = hostOrDsn.includes(':') && !hostOrDsn.startsWith('[')
+    ? `[${hostOrDsn}]`
+    : hostOrDsn;
+  const portPart = port ? `:${port}` : '';
+  const dbPart = database ? `/${database.replace(/^\/+/, '')}` : '';
+  return `${scheme}://${hostPart}${portPart}${dbPart}`;
+}
+
+function parseConnectionInfo(connectionString: string): ParsedConnectionInfo {
+  if (typeof connectionString !== 'string' || !connectionString.trim()) {
+    return {
+      driverKind: 'sqlite',
+      safeLocation: 'sqlite',
+      hasCredentials: false,
+    };
+  }
+
+  const trimmed = connectionString.trim();
+  const uriSchemeMatch = /^(postgresql|postgres|mysql|mariadb|sqlite):\/\//i.exec(trimmed);
+
+  if (uriSchemeMatch) {
+    const scheme = uriSchemeMatch[1].toLowerCase();
+    let host: string | undefined;
+    let port: number | undefined;
+    let database: string | undefined;
+    let hasCredentials = false;
+
+    try {
+      const parsed = new URL(trimmed);
+      hasCredentials = Boolean(parsed.username || parsed.password);
+      const rawHost = parsed.hostname ? safeDecodeUriComponent(parsed.hostname).replace(/^\[|\]$/g, '') : '';
+      if (rawHost) host = rawHost;
+      if (parsed.port && /^\d+$/.test(parsed.port)) {
+        const p = Number(parsed.port);
+        if (Number.isInteger(p) && p > 0 && p <= 65535) port = p;
+      }
+      const rawPath = parsed.pathname.replace(/^\/+/, '');
+      if (rawPath) {
+        database = safeDecodeUriComponent(rawPath);
+      }
+    } catch {
+      const afterScheme = trimmed.slice(uriSchemeMatch[0].length);
+      const qIdx = afterScheme.indexOf('?');
+      const withoutQuery = qIdx >= 0 ? afterScheme.slice(0, qIdx) : afterScheme;
+      const slashIdx = withoutQuery.indexOf('/');
+      const authority = slashIdx >= 0 ? withoutQuery.slice(0, slashIdx) : withoutQuery;
+      const pathPart = slashIdx >= 0 ? withoutQuery.slice(slashIdx + 1) : '';
+      const atIdx = authority.lastIndexOf('@');
+      if (atIdx >= 0) {
+        hasCredentials = true;
+      }
+      const hostPortRaw = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+      const parsedHp = parseServerHostPort(safeDecodeUriComponent(hostPortRaw));
+      host = parsedHp.host;
+      port = parsedHp.port;
+      if (pathPart) {
+        database = safeDecodeUriComponent(pathPart);
+      }
+    }
+
+    if (scheme === 'sqlite') {
+      const fullPath = host && database ? `${host}/${database}` : database || host || '';
+      const base = fullPath.split(/[\\/]/).at(-1)?.trim() || undefined;
+      return {
+        driverKind: 'sqlite',
+        safeLocation: base ?? (database || 'sqlite'),
+        ...(database ? { database } : {}),
+        hasCredentials,
+        ...(base ? { databaseFilename: base } : {}),
+      };
+    }
+
+    const driverKind: KicadDblDriverKind =
+      scheme === 'mysql' || scheme === 'mariadb' ? 'mysql' : 'postgres';
+    const locScheme = driverKind === 'mysql' ? 'mysql' : 'postgresql';
+    return {
+      driverKind,
+      safeLocation: buildRemoteSafeLocation(locScheme, host || 'localhost', port, database),
+      ...(host ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(database ? { database } : {}),
+      hasCredentials,
+    };
+  }
+
+  const segments = splitOdbcSegments(trimmed);
+  let driver = '';
+  let host: string | undefined;
+  let port: number | undefined;
+  let serverPort: number | undefined;
+  let database: string | undefined;
+  let dataSourceOrDbq: string | undefined;
+  let dsn: string | undefined;
+  let hasCredentials = false;
+  let bareCandidate: string | undefined;
+
+  for (const seg of segments) {
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx < 0) {
+      if (!bareCandidate) bareCandidate = unwrapOdbcValue(seg);
+      continue;
+    }
+    const key = seg.slice(0, eqIdx).trim().toLowerCase();
+    const val = unwrapOdbcValue(seg.slice(eqIdx + 1));
+
+    switch (key) {
+      case 'driver':
+        driver = val;
+        break;
+      case 'server':
+      case 'host':
+      case 'addr':
+      case 'address': {
+        const hp = parseServerHostPort(val);
+        if (hp.host) host = hp.host;
+        if (hp.port !== undefined) serverPort = hp.port;
+        break;
+      }
+      case 'port':
+        if (/^\d+$/.test(val)) {
+          const p = Number(val);
+          if (Number.isInteger(p) && p > 0 && p <= 65535) {
+            port = p;
+          }
+        }
+        break;
+      case 'database':
+      case 'db':
+        if (val) database = val;
+        break;
+      case 'data source':
+      case 'dbq':
+        if (val) {
+          dataSourceOrDbq = val;
+          if (!database) database = val;
+        }
+        break;
+      case 'uid':
+      case 'user':
+      case 'username':
+      case 'user id':
+        if (val.length > 0) hasCredentials = true;
+        break;
+      case 'pwd':
+      case 'password':
+        if (val.length > 0) hasCredentials = true;
+        break;
+      case 'dsn':
+        if (val) dsn = val;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (port === undefined && serverPort !== undefined) {
+    port = serverPort;
+  }
+
+  const isPostgres =
+    /postgres|psql|\bpg\b/i.test(driver) ||
+    (Boolean(host) && (port === 5432 || port === 54320 || /postgres/i.test(driver)));
+  const isMysql = /mysql|mariadb/i.test(driver);
+  const sqliteFileRegex = /\.(?:sqlite|db|sqlite3)$/i;
+  const isSqlite =
+    /sqlite/i.test(driver) ||
+    (!host &&
+      !dsn &&
+      (Boolean(dataSourceOrDbq) ||
+        sqliteFileRegex.test(database || '') ||
+        sqliteFileRegex.test(bareCandidate || '') ||
+        trimmed === ''));
+
+  if (isPostgres) {
+    return {
+      driverKind: 'postgres',
+      safeLocation: buildRemoteSafeLocation('postgresql', host || 'localhost', port, database),
+      ...(host ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(database ? { database } : {}),
+      hasCredentials,
+    };
+  }
+
+  if (isMysql) {
+    return {
+      driverKind: 'mysql',
+      safeLocation: buildRemoteSafeLocation('mysql', host || 'localhost', port, database),
+      ...(host ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(database ? { database } : {}),
+      hasCredentials,
+    };
+  }
+
+  if (isSqlite) {
+    const rawPath = (dataSourceOrDbq ?? database ?? bareCandidate ?? '').trim();
+    const base = rawPath ? rawPath.split(/[\\/]/).at(-1)?.trim() || undefined : undefined;
+    return {
+      driverKind: 'sqlite',
+      safeLocation: base ?? (database || 'sqlite'),
+      ...(database ? { database } : {}),
+      hasCredentials,
+      ...(base ? { databaseFilename: base } : {}),
+    };
+  }
+
+  return {
+    driverKind: 'odbc_other',
+    safeLocation: buildRemoteSafeLocation('odbc', host || dsn || 'odbc', port, database),
+    ...(host ? { host } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(database ? { database } : {}),
+    hasCredentials,
+  };
+}
+
 export function extractDatabaseFilename(connectionString: string): string | null {
   if (typeof connectionString !== 'string' || !connectionString.trim()) {
     return null;
   }
-  const trimmed = connectionString.trim();
-  const match = /(?:^|;)\s*(?:Database|Data Source|DBQ)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;]+))/i.exec(
-    trimmed,
-  );
-  const rawPath = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
-  if (rawPath) {
-    const base = rawPath.split(/[\\/]/).at(-1)?.trim() ?? '';
-    return base || null;
+  const info = parseConnectionInfo(connectionString);
+  if (info.driverKind !== 'sqlite') {
+    return null;
   }
-  if (/\.(?:sqlite|db|sqlite3)$/i.test(trimmed) && !trimmed.includes('=')) {
-    const base = trimmed.split(/[\\/]/).at(-1)?.trim() ?? '';
-    return base || null;
-  }
-  return null;
+  return info.databaseFilename ?? null;
 }
 
 export function quoteSqlIdent(ident: string): string {
@@ -207,7 +589,11 @@ export function parseKicadDblConfig(text: string): ParsedKicadDblConfig {
         ? parsed.connection_string.trim()
         : '';
 
-  const databaseFilename = extractDatabaseFilename(connectionString) ?? undefined;
+  const connInfo = parseConnectionInfo(connectionString);
+  const databaseFilename =
+    connInfo.driverKind === 'sqlite' ? connInfo.databaseFilename : undefined;
+  const expectedDbFilename =
+    connInfo.driverKind === 'sqlite' ? (databaseFilename ?? null) : null;
 
   const rawLibraries = Array.isArray(parsed.libraries) ? parsed.libraries : [];
   const libraries: KicadDblLibrarySpec[] = [];
@@ -291,13 +677,47 @@ export function parseKicadDblConfig(text: string): ParsedKicadDblConfig {
     });
   }
 
+  const tableNames: string[] = [];
+  const seenTables = new Set<string>();
+  for (const lib of libraries) {
+    if (!seenTables.has(lib.table)) {
+      seenTables.add(lib.table);
+      tableNames.push(lib.table);
+    }
+  }
+
   return {
     name,
     description,
     connectionString,
+    driverKind: connInfo.driverKind,
+    safeLocation: connInfo.safeLocation,
+    ...(connInfo.host ? { host: connInfo.host } : {}),
+    ...(connInfo.port !== undefined ? { port: connInfo.port } : {}),
+    ...(connInfo.database ? { database: connInfo.database } : {}),
+    hasCredentials: connInfo.hasCredentials,
+    tableNames,
+    expectedDbFilename,
     ...(databaseFilename ? { databaseFilename } : {}),
     libraries,
   };
+}
+
+function getRowLookupFromRecord(
+  row: Record<string, unknown>,
+): { exact: Map<string, string>; lower: Map<string, string> } {
+  const exact = new Map<string, string>();
+  const lower = new Map<string, string>();
+  for (const [col, rawVal] of Object.entries(row)) {
+    if (!col || UNSAFE_KEYS.has(col)) continue;
+    const val = dblValueToString(rawVal);
+    exact.set(col, val);
+    const lc = col.toLowerCase();
+    if (!lower.has(lc)) {
+      lower.set(lc, val);
+    }
+  }
+  return { exact, lower };
 }
 
 function getRowLookup(
@@ -338,6 +758,93 @@ const PROPERTY_LABEL_MAP: Record<string, string> = {
   exclude_from_sim: 'Exclude from Simulation',
 };
 
+export function mapKicadDblTableRows(params: MapKicadDblRowsParams): IndexedLibraryEntry[] {
+  const entries: IndexedLibraryEntry[] = [];
+  const { library, tableName, rows } = params;
+  const libraryName = library.name || params.fallbackLibraryName || params.sourceName;
+  const idPrefix = params.idPrefix ?? 'DBL';
+  const includeLibInId = params.includeLibraryNameInId ?? idPrefix === 'DBL';
+
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx += 1) {
+    const row = rows[rowIdx];
+    const lookup = getRowLookupFromRecord(row);
+    const keyVal =
+      lookupColumnValue(lookup, library.key)?.trim() ||
+      lookupColumnValue(lookup, 'Part Number')?.trim() ||
+      lookupColumnValue(lookup, 'MPN')?.trim() ||
+      lookupColumnValue(lookup, 'Name')?.trim() ||
+      lookupColumnValue(lookup, 'Value')?.trim() ||
+      `Part_${rowIdx + 1}`;
+
+    const symbolLibId = lookupColumnValue(lookup, library.symbols)?.trim() || undefined;
+    const footprintLibId = lookupColumnValue(lookup, library.footprints)?.trim() || undefined;
+
+    const fields: Record<string, string> = {};
+
+    for (const fieldSpec of library.fields) {
+      const val = lookupColumnValue(lookup, fieldSpec.column);
+      if (val !== undefined) {
+        setSafeField(fields, fieldSpec.name, val);
+      }
+    }
+
+    for (const [propKey, propCol] of Object.entries(library.properties)) {
+      const val = lookupColumnValue(lookup, propCol);
+      if (val !== undefined) {
+        const label = PROPERTY_LABEL_MAP[propKey] ?? propKey;
+        if (fields[label] === undefined) {
+          setSafeField(fields, label, val);
+        }
+      }
+    }
+
+    if (fields.Description === undefined) {
+      const fallbackDesc =
+        lookupColumnValue(lookup, 'Description') ?? lookupColumnValue(lookup, 'descr');
+      if (fallbackDesc !== undefined) {
+        setSafeField(fields, 'Description', fallbackDesc);
+      }
+    }
+    if (fields.Value === undefined) {
+      const fallbackVal = lookupColumnValue(lookup, 'Value')?.trim();
+      setSafeField(fields, 'Value', fallbackVal || keyVal);
+    }
+    if (footprintLibId && fields.Footprint === undefined) {
+      setSafeField(fields, 'Footprint', footprintLibId);
+    }
+    if (symbolLibId && fields.Symbol === undefined) {
+      setSafeField(fields, 'Symbol', symbolLibId);
+    }
+    setSafeField(fields, 'Library', libraryName);
+    setSafeField(fields, 'Scope', params.scope === 'project' ? 'Project' : 'Global');
+
+    const refPrefix = inferDblRefPrefix(fields, symbolLibId);
+    const libId = `${libraryName}:${keyVal}`;
+    const idLibSegment = params.idLibraryName ?? library.name;
+    const entryId = includeLibInId
+      ? `${idPrefix}:${params.sourceId}:${idLibSegment}:${tableName}:${rowIdx}:${keyVal}`
+      : `${idPrefix}:${params.sourceId}:${tableName}:${rowIdx}:${keyVal}`;
+
+    entries.push({
+      id: entryId,
+      sourceId: params.sourceId,
+      sourceName: params.sourceName,
+      scope: params.scope,
+      itemKind: 'part',
+      name: keyVal,
+      libraryName,
+      libId,
+      refPrefix,
+      ...(symbolLibId ? { symbolLibId } : {}),
+      ...(footprintLibId ? { footprintLibId } : {}),
+      fields,
+      ...(params.path ? { path: params.path } : {}),
+    });
+  }
+
+  return entries;
+}
+
 export async function queryKicadDblDatabase(
   dbBytes: Uint8Array,
   dblConfig: ParsedKicadDblConfig,
@@ -373,79 +880,33 @@ export async function queryKicadDblDatabase(
       }
 
       const { columns, values } = queryRes[0];
-      const libraryName = lib.name || dblConfig.name || params.sourceName;
-
-      for (let rowIdx = 0; rowIdx < values.length; rowIdx += 1) {
-        const lookup = getRowLookup(columns, values[rowIdx]);
-        const keyVal =
-          lookupColumnValue(lookup, lib.key)?.trim() ||
-          lookupColumnValue(lookup, 'Part Number')?.trim() ||
-          lookupColumnValue(lookup, 'MPN')?.trim() ||
-          lookupColumnValue(lookup, 'Name')?.trim() ||
-          lookupColumnValue(lookup, 'Value')?.trim() ||
-          `Part_${rowIdx + 1}`;
-
-        const symbolLibId = lookupColumnValue(lookup, lib.symbols)?.trim() || undefined;
-        const footprintLibId = lookupColumnValue(lookup, lib.footprints)?.trim() || undefined;
-
-        const fields: Record<string, string> = {};
-
-        for (const fieldSpec of lib.fields) {
-          const val = lookupColumnValue(lookup, fieldSpec.column);
-          if (val !== undefined) {
-            setSafeField(fields, fieldSpec.name, val);
+      const rows: Record<string, unknown>[] = [];
+      for (let r = 0; r < values.length; r += 1) {
+        const rowVals = values[r];
+        const rowObj: Record<string, unknown> = Object.create(null);
+        for (let c = 0; c < columns.length; c += 1) {
+          const col = columns[c];
+          if (!col || UNSAFE_KEYS.has(col)) continue;
+          if (!(col in rowObj)) {
+            rowObj[col] = rowVals[c];
           }
         }
-
-        for (const [propKey, propCol] of Object.entries(lib.properties)) {
-          const val = lookupColumnValue(lookup, propCol);
-          if (val !== undefined) {
-            const label = PROPERTY_LABEL_MAP[propKey] ?? propKey;
-            if (fields[label] === undefined) {
-              setSafeField(fields, label, val);
-            }
-          }
-        }
-
-        if (fields.Description === undefined) {
-          const fallbackDesc =
-            lookupColumnValue(lookup, 'Description') ?? lookupColumnValue(lookup, 'descr');
-          if (fallbackDesc !== undefined) {
-            setSafeField(fields, 'Description', fallbackDesc);
-          }
-        }
-        if (fields.Value === undefined) {
-          const fallbackVal = lookupColumnValue(lookup, 'Value')?.trim();
-          setSafeField(fields, 'Value', fallbackVal || keyVal);
-        }
-        if (footprintLibId && fields.Footprint === undefined) {
-          setSafeField(fields, 'Footprint', footprintLibId);
-        }
-        if (symbolLibId && fields.Symbol === undefined) {
-          setSafeField(fields, 'Symbol', symbolLibId);
-        }
-        setSafeField(fields, 'Library', libraryName);
-        setSafeField(fields, 'Scope', params.scope === 'project' ? 'Project' : 'Global');
-
-        const refPrefix = inferRefPrefix(fields, symbolLibId);
-        const libId = `${libraryName}:${keyVal}`;
-
-        entries.push({
-          id: `SQLite:${params.sourceId}:${actualTable}:${rowIdx}:${keyVal}`,
-          sourceId: params.sourceId,
-          sourceName: params.sourceName,
-          scope: params.scope,
-          itemKind: 'part',
-          name: keyVal,
-          libraryName,
-          libId,
-          refPrefix,
-          ...(symbolLibId ? { symbolLibId } : {}),
-          ...(footprintLibId ? { footprintLibId } : {}),
-          fields,
-          ...(params.path ? { path: params.path } : {}),
-        });
+        rows.push(rowObj);
       }
+
+      const mapped = mapKicadDblTableRows({
+        library: lib,
+        tableName: actualTable,
+        rows,
+        sourceId: params.sourceId,
+        sourceName: params.sourceName,
+        scope: params.scope,
+        fallbackLibraryName: dblConfig.name,
+        path: params.path,
+        idPrefix: 'SQLite',
+        includeLibraryNameInId: false,
+      });
+      entries.push(...mapped);
     }
   } finally {
     db.close();
@@ -584,7 +1045,7 @@ export async function autoDiscoverSqliteDatabase(
         setSafeField(fields, 'Library', tableName);
         setSafeField(fields, 'Scope', params.scope === 'project' ? 'Project' : 'Global');
 
-        const refPrefix = inferRefPrefix(fields, symbolLibId);
+        const refPrefix = inferDblRefPrefix(fields, symbolLibId);
         const libId = `${tableName}:${partName}`;
 
         entries.push({

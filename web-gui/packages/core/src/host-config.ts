@@ -135,6 +135,47 @@ function validateProfileConfig(rawProfile: unknown, expectedOrigin: string): Hos
   return result;
 }
 
+function validateDblBridgeUrl(value: unknown, expectedOrigin: string): string {
+  if (typeof value !== 'string') {
+    throw new HostConfigError('Host config "dblBridgeUrl" must be a non-empty string.');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('//') || /[\r\n\0]/.test(trimmed)) {
+    throw new HostConfigError(
+      'Invalid host config "dblBridgeUrl": must be a non-empty relative path "/" or http(s) URL.',
+    );
+  }
+  if (trimmed.startsWith('/')) {
+    let resolved: URL;
+    try {
+      resolved = new URL(trimmed, expectedOrigin);
+    } catch {
+      throw new HostConfigError('Invalid host config "dblBridgeUrl" relative URL.');
+    }
+    if (resolved.origin !== expectedOrigin) {
+      throw new HostConfigError(
+        `Invalid host config "dblBridgeUrl": resolved origin "${resolved.origin}" does not match "${expectedOrigin}".`,
+      );
+    }
+    return trimmed.replace(/\/+$/, '') || '/';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HostConfigError('Invalid host config "dblBridgeUrl" URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new HostConfigError(
+      `Invalid host config "dblBridgeUrl" protocol "${parsed.protocol}": only http(s) or relative "/" paths are allowed.`,
+    );
+  }
+  if (!parsed.hostname) {
+    throw new HostConfigError('Invalid host config "dblBridgeUrl": missing hostname.');
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
 /**
  * Validates and normalizes an untrusted `HostConfig` payload.
  * Returns `{}` for empty configs (standalone mode).
@@ -159,6 +200,14 @@ export function validateHostConfig(raw: unknown, origin?: string): HostConfig {
       throw new HostConfigError('Host config "appName" must be a non-empty string when provided.');
     }
     result.appName = record.appName.trim();
+  }
+
+  if (
+    record.dblBridgeUrl !== undefined &&
+    record.dblBridgeUrl !== null &&
+    record.dblBridgeUrl !== ''
+  ) {
+    result.dblBridgeUrl = validateDblBridgeUrl(record.dblBridgeUrl, getExpectedOrigin(origin));
   }
 
   if (record.edaCore !== undefined && record.edaCore !== null) {

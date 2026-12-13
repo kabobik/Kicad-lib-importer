@@ -46,7 +46,10 @@ function classifySourceTypeGroup(src: LibrarySourceConfig): LibraryTypeGroupKey 
   if (
     src.kind === 'sqlite_dbl' ||
     src.format === 'sqlite_dbl' ||
-    src.format === 'sqlite_auto'
+    src.format === 'sqlite_auto' ||
+    src.format === 'postgres_dbl' ||
+    src.format === 'mysql_dbl' ||
+    src.format === 'odbc_dbl'
   ) {
     return 'sqlite';
   }
@@ -208,7 +211,10 @@ function matchesFormatFilter(src: LibrarySourceConfig, filter: LibraryFormatFilt
     return (
       src.kind === 'sqlite_dbl' ||
       src.format === 'sqlite_dbl' ||
-      src.format === 'sqlite_auto'
+      src.format === 'sqlite_auto' ||
+      src.format === 'postgres_dbl' ||
+      src.format === 'mysql_dbl' ||
+      src.format === 'odbc_dbl'
     );
   }
   return (
@@ -232,6 +238,12 @@ function formatBadgeLabel(
     case 'kicad_pretty':
     case 'kicad_mod':
       return { label: t('libraryManager.fmtFp'), badgeClass: 'fp' };
+    case 'postgres_dbl':
+      return { label: t('libraryManager.fmtPgDbl'), badgeClass: 'dbl pg' };
+    case 'mysql_dbl':
+      return { label: t('libraryManager.fmtMysqlDbl'), badgeClass: 'dbl mysql' };
+    case 'odbc_dbl':
+      return { label: t('libraryManager.fmtOdbcDbl'), badgeClass: 'dbl odbc' };
     case 'sqlite_dbl':
     case 'sqlite_auto':
       return { label: t('libraryManager.fmtDbl'), badgeClass: 'dbl' };
@@ -271,6 +283,8 @@ function statusBadgeInfo(
   switch (effectiveStatus) {
     case 'needs_db':
       return { label: t('libraryManager.statusNeedsDb'), className: 'needs-db' };
+    case 'needs_bridge':
+      return { label: t('libraryManager.statusNeedsBridge'), className: 'needs-bridge' };
     case 'needs_reconnect':
       return { label: t('libraryManager.statusNeedsReconnect'), className: 'needs-reconnect' };
     case 'missing_local':
@@ -1637,6 +1651,11 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
                             {t('libraryManager.externalPathHint')}
                           </div>
                         )}
+                        {src.status === 'needs_bridge' && (
+                          <div className="lib-mgr-source-hint">
+                            {t('libraryManager.dbBridgeUnavailableHint')}
+                          </div>
+                        )}
                         {src.error && (
                           <div className="lib-mgr-source-error" role="alert">
                             {src.error}
@@ -1650,23 +1669,31 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
                       <td className="col-actions">
                         {canManage && (
                           <div className="lib-mgr-row-actions">
-                            {src.status === 'needs_db' && (
-                              <button
-                                type="button"
-                                className="pref-btn"
-                                data-action="attach-sqlite-db"
-                                disabled={busyAction}
-                                onClick={() => openSqliteDrawer(src)}
-                              >
-                                {t('libraryManager.actionAttachDb')}
-                              </button>
-                            )}
+                            {src.status === 'needs_db' &&
+                              src.format !== 'postgres_dbl' &&
+                              src.format !== 'mysql_dbl' &&
+                              src.format !== 'odbc_dbl' && (
+                                <button
+                                  type="button"
+                                  className="pref-btn"
+                                  data-action="attach-sqlite-db"
+                                  disabled={busyAction}
+                                  onClick={() => openSqliteDrawer(src)}
+                                >
+                                  {t('libraryManager.actionAttachDb')}
+                                </button>
+                              )}
                             {libraryManager && (
                               <button
                                 type="button"
-                                className="pref-btn"
+                                className="pref-btn lib-mgr-action-icon"
                                 data-action="reindex-lib-source"
                                 disabled={busyAction}
+                                aria-label={
+                                  src.kind === 'http'
+                                    ? t('libraryManager.actionSync')
+                                    : t('libraryManager.actionReindex')
+                                }
                                 title={
                                   src.kind === 'http'
                                     ? t('libraryManager.actionSync')
@@ -1674,21 +1701,19 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
                                 }
                                 onClick={() => void handleReindexOrSync(src)}
                               >
-                                ↻{' '}
-                                {src.kind === 'http'
-                                  ? t('libraryManager.actionSync')
-                                  : t('libraryManager.actionReindex')}
+                                <span aria-hidden="true">↻</span>
                               </button>
                             )}
                             <button
                               type="button"
-                              className="pref-btn danger"
+                              className="pref-btn danger lib-mgr-action-icon"
                               data-action="remove-lib-source"
                               disabled={busyAction}
+                              aria-label={t('libraryManager.actionRemove')}
                               title={t('libraryManager.actionRemove')}
                               onClick={() => void handleRemove(src)}
                             >
-                              🗑 {t('libraryManager.actionRemove')}
+                              <span aria-hidden="true">🗑</span>
                             </button>
                           </div>
                         )}

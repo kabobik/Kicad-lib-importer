@@ -48,6 +48,9 @@ const VALID_LIBRARY_SOURCE_FORMATS = new Set<LibrarySourceFormat>([
   'kicad_mod',
   'sqlite_dbl',
   'sqlite_auto',
+  'postgres_dbl',
+  'mysql_dbl',
+  'odbc_dbl',
   'http',
   'httplib',
   'sym_lib_table',
@@ -59,6 +62,7 @@ const VALID_LIBRARY_SOURCE_STATUSES = new Set<LibrarySourceStatus>([
   'ready',
   'needs_reconnect',
   'needs_db',
+  'needs_bridge',
   'missing_local',
   'indexing',
   'error',
@@ -274,6 +278,24 @@ function normalizeUiLibrary(raw: unknown): LibraryUiProfileSettings | undefined 
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizeLibraryLocation(rawLocation: string): string {
+  // Strip user:pass@ (or user@) from URI authority, e.g. postgresql://user:pass@host:5432/db
+  let sanitized = rawLocation.replace(
+    /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@\s]+@/,
+    '$1',
+  );
+  // Strip ODBC credential key=value segments (Pwd, Password, Uid, User, Username, User ID)
+  sanitized = sanitized
+    .replace(
+      /(?:^|;)\s*(?:Pwd|Password|Uid|User\s+ID|Username|User)\s*=\s*(?:\{[^}]*\}|"[^"]*"|'[^']*'|[^;]*)/gi,
+      '',
+    )
+    .replace(/^;+|;+$/g, '')
+    .replace(/;{2,}/g, ';')
+    .trim();
+  return sanitized;
+}
+
 function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -320,7 +342,10 @@ function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
       normalized.format = entry.format as LibrarySourceFormat;
     }
     if (typeof entry.location === 'string' && entry.location.length > 0) {
-      normalized.location = entry.location;
+      const safeLoc = sanitizeLibraryLocation(entry.location);
+      if (safeLoc.length > 0) {
+        normalized.location = safeLoc;
+      }
     }
     if (typeof entry.description === 'string' && entry.description.trim().length > 0) {
       normalized.description = entry.description.trim();
@@ -349,6 +374,9 @@ function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
     }
     if (typeof entry.hasToken === 'boolean') {
       normalized.hasToken = entry.hasToken;
+    }
+    if (typeof entry.hasCredentials === 'boolean') {
+      normalized.hasCredentials = entry.hasCredentials;
     }
     if (typeof entry.embedded === 'boolean') {
       normalized.embedded = entry.embedded;

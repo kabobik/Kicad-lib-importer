@@ -1,0 +1,43 @@
+name: kicad-web-gui
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    image: kicad-web-gui:dev
+    ports:
+      - "127.0.0.1:8098:8080"
+    read_only: true
+    volumes:
+      - "${KICAD_ENGINE_DIR:-../cache/web-editor-runtime/v0.3.0}:/srv/editor/engine:ro"
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - kicad-web-gui-net
+
+  dbl-bridge:
+    build: ./server/dbl-bridge
+    image: kicad-web-gui-dbl-bridge:dev
+    container_name: kicad-web-gui-dbl-bridge
+    environment:
+      - DBL_BRIDGE_ENABLED=1
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - kicad-web-gui-net
+
+networks:
+  kicad-web-gui-net:
+    driver: bridge

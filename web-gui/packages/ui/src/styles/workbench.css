@@ -2772,6 +2772,7 @@ input::-webkit-inner-spin-button {
 
 .pref-lib-status.needs-reconnect,
 .pref-lib-status.needs-db,
+.pref-lib-status.needs-bridge,
 .pref-lib-status.missing-local {
   border-color: #6b5634;
   background: #382e1e;
@@ -3293,8 +3294,13 @@ input::-webkit-inner-spin-button {
   width: 82px;
 }
 
+.lib-mgr-table .col-source {
+  max-width: 260px;
+}
+
 .lib-mgr-table .col-status {
-  width: 128px;
+  min-width: 128px;
+  width: auto;
   white-space: nowrap;
 }
 
@@ -3373,6 +3379,24 @@ input::-webkit-inner-spin-button {
   background: #192634;
 }
 
+.lib-mgr-fmt-badge.dbl.pg {
+  color: #8bc6ff;
+  border-color: #325577;
+  background: #18293b;
+}
+
+.lib-mgr-fmt-badge.dbl.mysql {
+  color: #f3bd76;
+  border-color: #684f2b;
+  background: #2f2416;
+}
+
+.lib-mgr-fmt-badge.dbl.odbc {
+  color: #c2b5ff;
+  border-color: #4f4478;
+  background: #242038;
+}
+
 .lib-mgr-fmt-badge.http {
   color: #d6a2ff;
   border-color: #563b6b;
@@ -3416,18 +3440,29 @@ input::-webkit-inner-spin-button {
   margin-top: 2px;
   font-size: 11px;
   color: var(--warning);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .lib-mgr-source-error {
   margin-top: 2px;
   font-size: 11px;
   color: var(--danger);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .lib-mgr-row-actions {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+.lib-mgr-row-actions .lib-mgr-action-icon {
+  padding: 3px 7px;
+  min-width: 28px;
+  min-height: 26px;
+  justify-content: center;
 }
 
 .lib-mgr-empty {

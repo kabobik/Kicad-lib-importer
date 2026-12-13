@@ -292,6 +292,7 @@ export const App: React.FC = () => {
       }
 
       setHostConfig(loadedConfig);
+      baseLibraryRegistry.setDblBridgeUrl(loadedConfig.dblBridgeUrl);
 
       const initialProfileProvider: ProfileProvider = loadedConfig.profile?.endpoint
         ? new HttpProfileProvider(loadedConfig.profile)

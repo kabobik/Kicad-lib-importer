@@ -36,14 +36,26 @@ export {
   loadSqlJs,
   extractDatabaseFilename,
   quoteSqlIdent,
+  inferDblRefPrefix,
+  mapKicadDblTableRows,
   parseKicadDblConfig,
   queryKicadDblDatabase,
   autoDiscoverSqliteDatabase,
+  type KicadDblDriverKind,
   type KicadDblFieldSpec,
   type KicadDblLibrarySpec,
+  type MapKicadDblRowsParams,
   type ParsedKicadDblConfig,
   type SqliteQueryParams,
 } from './sqlite-dbl-engine';
+export {
+  DblBridgeError,
+  queryRemoteDblViaBridge,
+  type SqliteDblEntry,
+  type DblBridgeErrorCode,
+  type QueryRemoteDblOptions,
+  type RemoteDblQueryResult,
+} from './dbl-bridge-client';
 export {
   validateHttpLibraryUrl,
   parseKicadHttplibConfig,
