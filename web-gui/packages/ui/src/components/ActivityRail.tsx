@@ -91,6 +91,16 @@ export const ActivityRail: React.FC = () => {
       >
         <Icon name="settings" />
       </button>
+      <button
+        type="button"
+        className="rail-btn"
+        data-action="preferences"
+        title={`${t('commands.preferences').replace(/…$/, '')} (Ctrl+,)`}
+        aria-label={t('dialogs.preferencesTitle')}
+        onClick={() => setDialog({ kind: 'preferences' })}
+      >
+        <Icon name="gear" />
+      </button>
     </nav>
   );
 };

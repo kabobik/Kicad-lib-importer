@@ -12,6 +12,7 @@ import {
   buildKiCadConfigFilesFromProfile,
   createTranslator,
   loadHostConfig,
+  type OpenProjectEntry,
   useLocaleStore,
   useProfileStore,
   useTaskStore,
@@ -19,6 +20,8 @@ import {
 } from '@kicad-web-gui/core';
 import { createEngineAdapter } from '@kicad-web-gui/engine-wasm';
 import {
+  BaseLibraryProvider,
+  BaseLibraryRegistry,
   DemoProvider,
   FflateArchiveExporter,
   FileSystemAccessProvider,
@@ -33,13 +36,16 @@ import {
 } from '@kicad-web-gui/providers';
 import { WorkbenchShell } from '@kicad-web-gui/ui';
 
-function getActiveProjectFiles(): ReadonlyMap<string, Uint8Array> | undefined {
+function getActiveProjectEntry(): OpenProjectEntry | undefined {
   const ws = useWorkspaceStore.getState();
   const activeTab = ws.tabs.find((tab) => tab.id === ws.activeTabId);
-  const activeProject = activeTab
+  return activeTab
     ? ws.projects.get(activeTab.projectId)
     : ws.projects.values().next().value;
-  return activeProject?.vfs.snapshot();
+}
+
+function getActiveProjectFiles(): ReadonlyMap<string, Uint8Array> | undefined {
+  return getActiveProjectEntry()?.vfs.snapshot();
 }
 
 function resolveRequestedEngineMode(config?: HostConfig): 'auto' | 'wasm' | 'mock' {
@@ -67,11 +73,14 @@ interface ProfileServicesWiring {
   profileProvider?: ProfileProvider;
   connectLocalProfileDir?: () => Promise<void>;
   onGridChanged?: (kind: EditorKind, visible: boolean, stepMm: number) => void;
+  baseLibraryRegistry: BaseLibraryRegistry;
+  baseLibraryProvider: BaseLibraryProvider;
+  standardLibraryProvider: StandardLibraryProvider;
 }
 
 function createStandaloneServices(
-  wasmUrl?: string,
-  wiring?: ProfileServicesWiring,
+  wasmUrl: string | undefined,
+  wiring: ProfileServicesWiring,
 ): WorkspaceServices {
   const workspaceProviders: WorkspaceProvider[] = [
     new FileSystemAccessProvider(),
@@ -81,8 +90,9 @@ function createStandaloneServices(
   ];
 
   const libraryProviders: LibraryProvider[] = [
+    wiring.baseLibraryProvider,
     new SqliteDblLibraryProvider(),
-    new StandardLibraryProvider(getActiveProjectFiles),
+    wiring.standardLibraryProvider,
   ];
 
   return {
@@ -94,7 +104,7 @@ function createStandaloneServices(
         buildProfileConfigFiles: (profile: UserProfileV1) =>
           buildKiCadConfigFilesFromProfile(profile),
         onGridChanged: (edKind: EditorKind, visible: boolean, stepMm: number) => {
-          if (wiring?.onGridChanged) {
+          if (wiring.onGridChanged) {
             wiring.onGridChanged(edKind, visible, stepMm);
           } else if (useProfileStore.getState().loaded) {
             useProfileStore.getState().updateEditorGrid(edKind, { visible, stepMm });
@@ -108,8 +118,10 @@ function createStandaloneServices(
     archiveExporter: new FflateArchiveExporter(),
     workspaceProviders,
     libraryProviders,
-    profileProvider: wiring?.profileProvider,
-    connectLocalProfileDir: wiring?.connectLocalProfileDir,
+    baseLibraryResolver: wiring.baseLibraryRegistry,
+    libraryManager: wiring.baseLibraryRegistry,
+    profileProvider: wiring.profileProvider,
+    connectLocalProfileDir: wiring.connectLocalProfileDir,
   };
 }
 
@@ -121,6 +133,42 @@ export const App: React.FC = () => {
     let cancelled = false;
     let suppressLocaleToProfile = false;
     let applyingProfileSync = false;
+
+    const standardLibraryProvider = new StandardLibraryProvider(getActiveProjectFiles);
+    const baseLibraryRegistry = new BaseLibraryRegistry({
+      standardProvider: standardLibraryProvider,
+    });
+    const baseLibraryProvider = new BaseLibraryProvider(
+      baseLibraryRegistry,
+      standardLibraryProvider,
+    );
+
+    let currentProjectVfs: OpenProjectEntry['vfs'] | null = null;
+    let unsubProjectVfs: (() => void) | null = null;
+
+    const syncActiveProjectVfs = (): void => {
+      const activeProject = getActiveProjectEntry();
+      const nextVfs = activeProject?.vfs ?? null;
+      if (nextVfs === currentProjectVfs) {
+        return;
+      }
+      if (unsubProjectVfs) {
+        unsubProjectVfs();
+        unsubProjectVfs = null;
+      }
+      currentProjectVfs = nextVfs;
+      baseLibraryRegistry.syncProjectFiles(nextVfs?.snapshot());
+      if (nextVfs) {
+        unsubProjectVfs = nextVfs.subscribe(() => {
+          baseLibraryRegistry.syncProjectFiles(nextVfs.snapshot());
+        });
+      }
+    };
+
+    syncActiveProjectVfs();
+    const unsubWorkspace = useWorkspaceStore.subscribe(() => {
+      syncActiveProjectVfs();
+    });
 
     const handleEngineGridChanged = (edKind: EditorKind, visible: boolean, stepMm: number): void => {
       if (applyingProfileSync) {
@@ -156,6 +204,11 @@ export const App: React.FC = () => {
           await useProfileStore.getState().initProfile(localProvider);
         } finally {
           suppressLocaleToProfile = false;
+        }
+        try {
+          await baseLibraryRegistry.hydrate(useProfileStore.getState().profile.libraries);
+        } catch {
+          // Non-fatal: preserve existing registry state if hydration fails.
         }
       } else {
         useProfileStore.getState().setProvider(localProvider);
@@ -214,6 +267,9 @@ export const App: React.FC = () => {
     const standalone = createStandaloneServices(undefined, {
       connectLocalProfileDir,
       onGridChanged: handleEngineGridChanged,
+      baseLibraryRegistry,
+      baseLibraryProvider,
+      standardLibraryProvider,
     });
     useWorkspaceStore.getState().registerServices(standalone);
 
@@ -254,6 +310,16 @@ export const App: React.FC = () => {
         return;
       }
 
+      try {
+        await baseLibraryRegistry.hydrate(useProfileStore.getState().profile.libraries);
+      } catch {
+        // Non-fatal: registry remains usable with cached/in-memory state.
+      }
+
+      if (cancelled) {
+        return;
+      }
+
       const resolvedProfileProvider =
         useProfileStore.getState().provider ?? initialProfileProvider;
       const baseServices: WorkspaceServices = {
@@ -280,6 +346,9 @@ export const App: React.FC = () => {
             profileProvider: activeProfileProvider,
             connectLocalProfileDir,
             onGridChanged: handleEngineGridChanged,
+            baseLibraryRegistry,
+            baseLibraryProvider,
+            standardLibraryProvider,
           })
         : {
             ...baseServices,
@@ -342,6 +411,11 @@ export const App: React.FC = () => {
       controller.abort();
       unsubProfile();
       unsubLocale();
+      unsubWorkspace();
+      if (unsubProjectVfs) {
+        unsubProjectVfs();
+        unsubProjectVfs = null;
+      }
     };
   }, []);
 

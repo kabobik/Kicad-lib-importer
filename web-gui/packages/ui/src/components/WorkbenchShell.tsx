@@ -811,6 +811,12 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         run: () => setDialog({ kind: 'preferences' }),
       },
       {
+        id: 'settings.manageLibraries',
+        labelKey: 'commands.manageLibraries',
+        category: 'Settings',
+        run: () => setDialog({ kind: 'preferences', initialTab: 'libraries' }),
+      },
+      {
         id: 'settings.switchLocale',
         labelKey: 'commands.switchLocale',
         category: 'Settings',

@@ -4,7 +4,14 @@ import type {
   EditorGridSettings,
   EditorProfileSettings,
   GridStyle,
+  LibraryScopeFilter,
+  LibrarySourceConfig,
+  LibrarySourceKind,
+  LibrarySourceScope,
+  LibrarySourceStatus,
+  LibraryUiProfileSettings,
   MagneticOption,
+  MenuBarMode,
   RoutingMode,
   UserProfileV1,
 } from '@kicad-web-gui/protocol';
@@ -24,6 +31,22 @@ const VALID_DISPLAY_UNITS = new Set<DisplayUnits>(['mm', 'mil', 'in']);
 const VALID_CURSOR_STYLES = new Set<CursorStyle>(['small_cross', 'full_cross']);
 const VALID_ROUTING_MODES = new Set<RoutingMode>(['highlight', 'shove', 'walkaround']);
 const VALID_MAGNETIC_OPTIONS = new Set<MagneticOption>(['off', 'routing', 'always']);
+const VALID_LIBRARY_SOURCE_KINDS = new Set<LibrarySourceKind>([
+  'kicad_sym',
+  'kicad_pretty',
+  'folder',
+  'sqlite_dbl',
+  'http',
+]);
+const VALID_LIBRARY_SOURCE_SCOPES = new Set<LibrarySourceScope>(['project', 'global']);
+const VALID_LIBRARY_SOURCE_STATUSES = new Set<LibrarySourceStatus>([
+  'ready',
+  'needs_reconnect',
+  'indexing',
+  'error',
+  'disabled',
+]);
+const VALID_LIBRARY_SCOPE_FILTERS = new Set<LibraryScopeFilter>(['all', 'project', 'global']);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -187,6 +210,121 @@ function normalizeBooleanRecord(raw: unknown): Record<string, boolean> | undefin
   return hasEntry ? out : undefined;
 }
 
+function normalizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      continue;
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || UNSAFE_KEYS.has(trimmed) || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeUiLibrary(raw: unknown): LibraryUiProfileSettings | undefined {
+  if (!isPlainObject(raw)) {
+    return undefined;
+  }
+  const out: LibraryUiProfileSettings = {};
+  const visibleFields = normalizeStringArray(raw.visibleFields);
+  if (visibleFields !== undefined) {
+    out.visibleFields = visibleFields;
+  }
+  const columnOrder = normalizeStringArray(raw.columnOrder);
+  if (columnOrder !== undefined) {
+    out.columnOrder = columnOrder;
+  }
+  const groupBy = normalizeStringArray(raw.groupBy);
+  if (groupBy !== undefined) {
+    out.groupBy = groupBy;
+  }
+  if (
+    typeof raw.scopeFilter === 'string' &&
+    VALID_LIBRARY_SCOPE_FILTERS.has(raw.scopeFilter as LibraryScopeFilter)
+  ) {
+    out.scopeFilter = raw.scopeFilter as LibraryScopeFilter;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeLibrarySources(raw: unknown): LibrarySourceConfig[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: LibrarySourceConfig[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) {
+      continue;
+    }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id || UNSAFE_KEYS.has(id) || seen.has(id)) {
+      continue;
+    }
+    if (
+      typeof entry.kind !== 'string' ||
+      !VALID_LIBRARY_SOURCE_KINDS.has(entry.kind as LibrarySourceKind)
+    ) {
+      continue;
+    }
+    seen.add(id);
+    const name =
+      typeof entry.name === 'string' && entry.name.trim().length > 0
+        ? entry.name.trim()
+        : id;
+    const scope: LibrarySourceScope =
+      typeof entry.scope === 'string' &&
+      VALID_LIBRARY_SOURCE_SCOPES.has(entry.scope as LibrarySourceScope)
+        ? (entry.scope as LibrarySourceScope)
+        : 'global';
+    const enabled = typeof entry.enabled === 'boolean' ? entry.enabled : true;
+
+    const normalized: LibrarySourceConfig = {
+      id,
+      name,
+      kind: entry.kind as LibrarySourceKind,
+      scope,
+      enabled,
+    };
+    if (typeof entry.location === 'string' && entry.location.length > 0) {
+      normalized.location = entry.location;
+    }
+    if (
+      typeof entry.itemCount === 'number' &&
+      Number.isFinite(entry.itemCount) &&
+      entry.itemCount >= 0
+    ) {
+      normalized.itemCount = Math.floor(entry.itemCount);
+    }
+    if (typeof entry.updatedAt === 'string' && entry.updatedAt.trim().length > 0) {
+      normalized.updatedAt = entry.updatedAt;
+    }
+    if (
+      typeof entry.status === 'string' &&
+      VALID_LIBRARY_SOURCE_STATUSES.has(entry.status as LibrarySourceStatus)
+    ) {
+      normalized.status = entry.status as LibrarySourceStatus;
+    }
+    if (typeof entry.error === 'string' && entry.error.length > 0) {
+      normalized.error = entry.error;
+    }
+    if (typeof entry.readonly === 'boolean') {
+      normalized.readonly = entry.readonly;
+    }
+    out.push(normalized);
+  }
+  return out;
+}
+
 function createDefaultSchLikeEditor(): EditorProfileSettings {
   return {
     grid: {
@@ -266,7 +404,10 @@ export function createDefaultUserProfile(nowIso?: string): UserProfileV1 {
       hicontrastDimmingFactor: 0.45,
     },
     hotkeys: {},
-    ui: {},
+    ui: {
+      menuBarMode: 'compact',
+    },
+    libraries: [],
   };
 }
 
@@ -306,7 +447,10 @@ export function normalizeUserProfile(raw: unknown): UserProfileV1 {
     appearance.customColors = customColors;
   }
 
-  const ui: UserProfileV1['ui'] = {};
+  const menuBarMode: MenuBarMode = rawUi.menuBarMode === 'classic' ? 'classic' : 'compact';
+  const ui: UserProfileV1['ui'] = {
+    menuBarMode,
+  };
   if (rawUi.locale === 'en' || rawUi.locale === 'ru') {
     ui.locale = rawUi.locale;
   }
@@ -335,6 +479,10 @@ export function normalizeUserProfile(raw: unknown): UserProfileV1 {
   const libraryColumns = normalizeBooleanRecord(rawUi.libraryColumns);
   if (libraryColumns) {
     ui.libraryColumns = libraryColumns;
+  }
+  const uiLibrary = normalizeUiLibrary(rawUi.library);
+  if (uiLibrary) {
+    ui.library = uiLibrary;
   }
 
   return {
@@ -395,6 +543,7 @@ export function normalizeUserProfile(raw: unknown): UserProfileV1 {
     appearance,
     hotkeys: normalizeStringRecord(raw.hotkeys),
     ui,
+    libraries: normalizeLibrarySources(raw.libraries),
   };
 }
 
@@ -469,6 +618,18 @@ export function mergeUserProfile(
         )
       : undefined;
 
+  const mergedUiLibrary =
+    normalizedBase.ui.library || isPlainObject(patchUi.library)
+      ? assignDefined(
+          (normalizedBase.ui.library ?? {}) as Record<string, unknown>,
+          patchUi.library,
+        )
+      : undefined;
+
+  const mergedLibraries = Array.isArray(rawPatch.libraries)
+    ? rawPatch.libraries
+    : normalizedBase.libraries;
+
   const updatedAt =
     typeof nowIso === 'string' && nowIso.trim().length > 0
       ? nowIso
@@ -506,7 +667,9 @@ export function mergeUserProfile(
       ),
       ...(mergedLayout ? { layout: mergedLayout } : {}),
       ...(mergedLibraryColumns ? { libraryColumns: mergedLibraryColumns } : {}),
+      ...(mergedUiLibrary ? { library: mergedUiLibrary } : {}),
     },
+    libraries: mergedLibraries,
   });
 }
 

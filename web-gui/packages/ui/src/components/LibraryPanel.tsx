@@ -1,8 +1,27 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { LibraryFieldDef, LibraryProvider, LibraryRecord } from '@kicad-web-gui/protocol';
-import { useLayoutStore, useTaskStore, useWorkspaceStore } from '@kicad-web-gui/core';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  LibraryFieldDef,
+  LibraryManagerService,
+  LibraryProvider,
+  LibraryRecord,
+  LibraryScopeFilter,
+  LibraryUiProfileSettings,
+} from '@kicad-web-gui/protocol';
+import {
+  renderFootprintSvgPreview,
+  renderSymbolSvgPreview,
+  useLayoutStore,
+  useProfileStore,
+  useTaskStore,
+  useWorkspaceStore,
+} from '@kicad-web-gui/core';
 import { Icon } from './Icons';
-import { PanelHeader, useI18n, useWorkbench } from '../workbench-context';
+import {
+  PanelHeader,
+  WorkbenchContext,
+  enrichLibraryPayload,
+  useI18n,
+} from '../workbench-context';
 
 const ROW_HEIGHT = 23;
 const OVERSCAN = 6;
@@ -23,41 +42,91 @@ type VirtualRow =
       record: LibraryRecord;
     };
 
+export interface LibraryPanelProps {
+  onOpenLibraryManager?: () => void;
+}
+
 function toSvgDataUri(svg: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-export const LibraryPanel: React.FC = () => {
+function pickDefaultProviderId(
+  providers: LibraryProvider[],
+  libraryManager?: LibraryManagerService,
+): string {
+  if (providers.length === 0) return '';
+  const hasBaseProvider = providers.some((p) => p.id === 'base-libraries');
+  const hasSqliteDbl = providers.some((p) => p.id === 'sqlite-dbl');
+  const managerEnabled = libraryManager?.getSources().some((s) => s.enabled) ?? false;
+  const profileEnabled = useProfileStore.getState().profile.libraries.some((s) => s.enabled);
+
+  if (hasBaseProvider && (managerEnabled || profileEnabled || !hasSqliteDbl)) {
+    return 'base-libraries';
+  }
+  if (hasSqliteDbl) {
+    return 'sqlite-dbl';
+  }
+  return providers[0].id;
+}
+
+function persistLibraryUi(patch: Partial<LibraryUiProfileSettings>): void {
+  const uiPatch: { library: LibraryUiProfileSettings } = { library: patch };
+  useProfileStore.getState().updateProfile({ ui: uiPatch });
+}
+
+export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager }) => {
   const { t } = useI18n();
-  const { activeTab, activeEngine, setPendingPlacePart } = useWorkbench();
+  const workbench = useContext(WorkbenchContext);
+  const activeTab = workbench?.activeTab ?? null;
+  const activeEngine = workbench?.activeEngine ?? null;
+  const setPendingPlacePart = workbench?.setPendingPlacePart ?? (() => {});
+  const setDialog = workbench?.setDialog ?? (() => {});
 
   const sideOf = useLayoutStore((s) => s.sideOf);
   const toggleSide = useLayoutStore((s) => s.toggleSide);
   const services = useWorkspaceStore((s) => s.services);
   const projects = useWorkspaceStore((s) => s.projects);
 
+  const profileLoaded = useProfileStore((s) => s.loaded);
+  const profileUpdatedAt = useProfileStore((s) => s.profile.updatedAt);
+
   const providers: LibraryProvider[] = services?.libraryProviders ?? [];
-  const [providerId, setProviderId] = useState<string>(() => {
-    const dbl = providers.find((p) => p.id === 'sqlite-dbl');
-    return dbl?.id ?? providers[0]?.id ?? '';
-  });
+  const libraryManager = services?.libraryManager;
+  const [libVersion, setLibVersion] = useState(0);
+  const userSelectedProviderRef = useRef(false);
+
+  const [providerId, setProviderId] = useState<string>(() =>
+    pickDefaultProviderId(providers, libraryManager),
+  );
 
   useEffect(() => {
-    if (!providers.some((p) => p.id === providerId) && providers[0]) {
-      const dbl = providers.find((p) => p.id === 'sqlite-dbl');
-      setProviderId(dbl?.id ?? providers[0].id);
+    if (!libraryManager?.subscribe) return;
+    return libraryManager.subscribe(() => {
+      setLibVersion((v) => v + 1);
+    });
+  }, [libraryManager]);
+
+  useEffect(() => {
+    if (providers.length === 0) return;
+    const stillValid = providers.some((p) => p.id === providerId);
+    if (!stillValid || !userSelectedProviderRef.current) {
+      const preferred = pickDefaultProviderId(providers, libraryManager);
+      if (preferred && preferred !== providerId) {
+        setProviderId(preferred);
+      }
     }
-  }, [providers, providerId]);
+  }, [providers, providerId, libraryManager, libVersion]);
 
   const activeProvider = useMemo(
     () => providers.find((p) => p.id === providerId) ?? providers[0] ?? null,
     [providers, providerId],
   );
 
-  const [fields, setFields] = useState<LibraryFieldDef[]>([]);
+  const [providerFields, setProviderFields] = useState<LibraryFieldDef[]>([]);
   const [columnOrder, setColumnOrder] = useState<string[]>([]);
   const [visibleFields, setVisibleFields] = useState<Set<string>>(() => new Set());
   const [groupBy, setGroupBy] = useState<string[]>(['ElementType', 'ElementSubType']);
+  const [scopeFilter, setScopeFilter] = useState<LibraryScopeFilter>('all');
   const [foldedGroups, setFoldedGroups] = useState<Set<string>>(() => new Set());
 
   const [search, setSearch] = useState('');
@@ -74,35 +143,26 @@ export const LibraryPanel: React.FC = () => {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isDraggingPartRef = useRef(false);
+  const lastHydratedProfileKeyRef = useRef<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(360);
 
-  // Load field definitions when provider changes
+  // Load field definitions when provider or library sources change
   useEffect(() => {
     if (!activeProvider) {
-      setFields([]);
-      setColumnOrder([]);
-      setVisibleFields(new Set());
+      setProviderFields([]);
       return;
     }
     let cancelled = false;
     void activeProvider.listFields().then((defs) => {
-      if (cancelled) return;
-      setFields(defs);
-      setColumnOrder(defs.map((d) => d.id));
-      const defaults = defs.filter((d) => d.defaultVisible !== false).map((d) => d.id);
-      setVisibleFields(new Set(defaults.length > 0 ? defaults : defs.slice(0, 2).map((d) => d.id)));
-      const availableIds = new Set(defs.map((d) => d.id));
-      setGroupBy((prev) => {
-        const kept = prev.filter((g) => availableIds.has(g));
-        if (kept.length > 0) return kept;
-        return defs.filter((d) => d.groupable).slice(0, 2).map((d) => d.id);
-      });
+      if (!cancelled) {
+        setProviderFields(defs);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [activeProvider]);
+  }, [activeProvider, libVersion]);
 
   const activeProjectId = activeTab?.projectId ?? null;
   const projectCount = projects.size;
@@ -119,7 +179,6 @@ export const LibraryPanel: React.FC = () => {
       .then((res) => {
         if (controller.signal.aborted) return;
         setRecords(res);
-        setSelectedId((prev) => (prev && res.some((r) => r.id === prev) ? prev : res[0]?.id ?? null));
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -130,18 +189,187 @@ export const LibraryPanel: React.FC = () => {
         }
       });
     return () => controller.abort();
-  }, [activeProvider, search, activeProjectId, projectCount]);
+  }, [activeProvider, search, activeProjectId, projectCount, libVersion]);
 
-  const selectedRecord = useMemo(
-    () => records.find((r) => r.id === selectedId) ?? records[0] ?? null,
-    [records, selectedId],
-  );
+  // Dynamically discover all field keys across provider definitions + returned records
+  const fields = useMemo<LibraryFieldDef[]>(() => {
+    const byId = new Map<string, LibraryFieldDef>();
+    for (const def of providerFields) {
+      byId.set(def.id, def);
+    }
+    for (const rec of records) {
+      for (const key of Object.keys(rec.fields)) {
+        if (!key || byId.has(key)) continue;
+        byId.set(key, {
+          id: key,
+          label: key,
+          groupable: true,
+          defaultVisible: false,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [providerFields, records]);
 
-  // Fetch SVG preview lazily when preview drawer is expanded
+  // Hydrate saved column/group/scope settings when profile finishes loading or changes externally,
+  // and append newly discovered dynamic fields to columnOrder without wiping saved state.
   useEffect(() => {
-    if (!previewOpen || !activeProvider?.getPreview || !selectedRecord) {
+    const fieldIds = fields.map((f) => f.id);
+
+    if (!profileLoaded) {
+      setColumnOrder((prev) => {
+        if (prev.length === 0) return fieldIds;
+        const next = [...prev];
+        for (const id of fieldIds) {
+          if (!next.includes(id)) next.push(id);
+        }
+        return next;
+      });
+      if (providerFields.length > 0) {
+        const defaults = providerFields
+          .filter((d) => d.defaultVisible !== false)
+          .map((d) => d.id);
+        setVisibleFields((prev) =>
+          prev.size > 0
+            ? prev
+            : new Set(defaults.length > 0 ? defaults : providerFields.slice(0, 2).map((d) => d.id)),
+        );
+        const availableIds = new Set(fieldIds);
+        setGroupBy((prev) => {
+          const kept = prev.filter((g) => availableIds.has(g));
+          if (kept.length > 0) return kept;
+          return providerFields.filter((d) => d.groupable).slice(0, 2).map((d) => d.id);
+        });
+      }
       return;
     }
+
+    const saved = useProfileStore.getState().profile.ui.library;
+    const isProfileSync = lastHydratedProfileKeyRef.current !== profileUpdatedAt;
+    if (isProfileSync) {
+      lastHydratedProfileKeyRef.current = profileUpdatedAt;
+      if (saved?.scopeFilter !== undefined) {
+        setScopeFilter(saved.scopeFilter);
+      } else {
+        setScopeFilter('all');
+      }
+      if (saved?.visibleFields !== undefined) {
+        setVisibleFields(new Set(saved.visibleFields));
+      } else if (providerFields.length > 0) {
+        const defaults = providerFields
+          .filter((d) => d.defaultVisible !== false)
+          .map((d) => d.id);
+        setVisibleFields(
+          new Set(defaults.length > 0 ? defaults : providerFields.slice(0, 2).map((d) => d.id)),
+        );
+      }
+      if (saved?.groupBy !== undefined) {
+        setGroupBy(saved.groupBy);
+      } else if (providerFields.length > 0) {
+        const availableIds = new Set(fieldIds);
+        setGroupBy((prev) => {
+          const kept = prev.filter((g) => availableIds.has(g));
+          if (kept.length > 0) return kept;
+          return providerFields.filter((d) => d.groupable).slice(0, 2).map((d) => d.id);
+        });
+      }
+    } else {
+      if (saved?.visibleFields === undefined && providerFields.length > 0) {
+        const defaults = providerFields
+          .filter((d) => d.defaultVisible !== false)
+          .map((d) => d.id);
+        setVisibleFields((prev) =>
+          prev.size > 0
+            ? prev
+            : new Set(defaults.length > 0 ? defaults : providerFields.slice(0, 2).map((d) => d.id)),
+        );
+      }
+      if (saved?.groupBy === undefined && providerFields.length > 0) {
+        const availableIds = new Set(fieldIds);
+        setGroupBy((prev) => {
+          const kept = prev.filter((g) => availableIds.has(g));
+          if (kept.length > 0) return kept;
+          return providerFields.filter((d) => d.groupable).slice(0, 2).map((d) => d.id);
+        });
+      }
+    }
+
+    setColumnOrder((prev) => {
+      const base = isProfileSync
+        ? [...(saved?.columnOrder ?? [])]
+        : prev.length > 0
+          ? [...prev]
+          : [...(saved?.columnOrder ?? [])];
+      const seen = new Set(base);
+      let changed = isProfileSync || base.length === 0;
+      for (const id of fieldIds) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          base.push(id);
+          changed = true;
+        }
+      }
+      if (!changed && base.length === prev.length && base.every((id, idx) => id === prev[idx])) {
+        return prev;
+      }
+      return base;
+    });
+  }, [profileLoaded, profileUpdatedAt, fields, providerFields]);
+
+  const filteredRecords = useMemo(() => {
+    if (scopeFilter === 'all') return records;
+    if (scopeFilter === 'project') {
+      return records.filter((rec) => rec.scope === 'project' || rec.fields.Scope === 'Project');
+    }
+    return records.filter(
+      (rec) =>
+        rec.scope === 'global' ||
+        (rec.scope === undefined &&
+          activeProvider?.scope === 'global' &&
+          rec.fields.Scope !== 'Project'),
+    );
+  }, [records, scopeFilter, activeProvider?.scope]);
+
+  useEffect(() => {
+    setSelectedId((prev) =>
+      prev && filteredRecords.some((r) => r.id === prev)
+        ? prev
+        : filteredRecords[0]?.id ?? null,
+    );
+  }, [filteredRecords]);
+
+  const selectedRecord = useMemo(
+    () => filteredRecords.find((r) => r.id === selectedId) ?? filteredRecords[0] ?? null,
+    [filteredRecords, selectedId],
+  );
+
+  // Fetch / render SVG preview lazily when preview drawer is expanded
+  useEffect(() => {
+    if (!previewOpen || !selectedRecord) {
+      return;
+    }
+
+    const localSymSvg = selectedRecord.symbolSexpr
+      ? renderSymbolSvgPreview(selectedRecord.symbolSexpr, undefined, selectedRecord.name)
+      : null;
+    const localFpSvg = selectedRecord.footprintSexpr
+      ? renderFootprintSvgPreview(selectedRecord.footprintSexpr)
+      : null;
+
+    if (localSymSvg || localFpSvg) {
+      setPreviewSvgs({
+        recordId: selectedRecord.id,
+        symbolSvg: localSymSvg ?? undefined,
+        footprintSvg: localFpSvg ?? undefined,
+      });
+    } else {
+      setPreviewSvgs(null);
+    }
+
+    if ((localSymSvg && localFpSvg) || !activeProvider?.getPreview) {
+      return;
+    }
+
     const controller = new AbortController();
     void activeProvider
       .getPreview(selectedRecord.id, controller.signal)
@@ -149,14 +377,18 @@ export const LibraryPanel: React.FC = () => {
         if (!controller.signal.aborted) {
           setPreviewSvgs({
             recordId: selectedRecord.id,
-            symbolSvg: res.symbolSvg,
-            footprintSvg: res.footprintSvg,
+            symbolSvg: localSymSvg ?? res.symbolSvg,
+            footprintSvg: localFpSvg ?? res.footprintSvg,
           });
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setPreviewSvgs({ recordId: selectedRecord.id });
+          setPreviewSvgs({
+            recordId: selectedRecord.id,
+            symbolSvg: localSymSvg ?? undefined,
+            footprintSvg: localFpSvg ?? undefined,
+          });
         }
       });
     return () => controller.abort();
@@ -248,9 +480,9 @@ export const LibraryPanel: React.FC = () => {
         }
       }
     };
-    build(records, 0, []);
+    build(filteredRecords, 0, []);
     return out;
-  }, [records, groupBy, foldedGroups, t]);
+  }, [filteredRecords, groupBy, foldedGroups, t]);
 
   const totalRows = flatRows.length;
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
@@ -269,7 +501,8 @@ export const LibraryPanel: React.FC = () => {
   const handlePlaceClick = async (rec: LibraryRecord) => {
     if (!activeProvider || !activeEngine || !activeTab || !canPlaceTarget) return;
     try {
-      const payload = await activeProvider.resolvePayload(rec.id);
+      const rawPayload = await activeProvider.resolvePayload(rec.id);
+      const payload = await enrichLibraryPayload(rawPayload, services?.baseLibraryResolver);
       if (activeEngine.id.startsWith('wasm-')) {
         if (activeTab.kind === 'pcb') {
           await activeEngine.placeFootprint(payload);
@@ -290,6 +523,20 @@ export const LibraryPanel: React.FC = () => {
     }
   };
 
+  const handleManageLibraries = () => {
+    if (onOpenLibraryManager) {
+      onOpenLibraryManager();
+    } else {
+      setDialog({ kind: 'preferences', initialTab: 'libraries' });
+    }
+  };
+
+  const handleScopeSelect = (nextScope: LibraryScopeFilter) => {
+    setScopeFilter(nextScope);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    persistLibraryUi({ scopeFilter: nextScope });
+  };
+
   const activeProject = activeTab ? projects.get(activeTab.projectId) : null;
 
   return (
@@ -304,22 +551,34 @@ export const LibraryPanel: React.FC = () => {
         icon="library"
         subtitle={activeProject?.descriptor.name}
         actions={
-          <button
-            type="button"
-            className="lib-tools-btn"
-            style={{
-              padding: '3px 8px',
-              border: '1px solid var(--line)',
-              borderRadius: 4,
-              fontSize: 12,
-              background: columnsOpen ? 'var(--accent-bg)' : 'var(--raised)',
-              color: columnsOpen ? 'var(--accent)' : 'var(--text)',
-            }}
-            aria-expanded={columnsOpen}
-            onClick={() => setColumnsOpen((v) => !v)}
-          >
-            {t('library.columns')}
-          </button>
+          <div className="lib-header-actions">
+            <button
+              type="button"
+              className="icon-button lib-manage-btn"
+              data-action="manage-libraries"
+              aria-label={t('library.manageLibraries')}
+              title={t('library.manageLibraries')}
+              onClick={handleManageLibraries}
+            >
+              <Icon name="gear" />
+            </button>
+            <button
+              type="button"
+              className="lib-tools-btn"
+              style={{
+                padding: '3px 8px',
+                border: '1px solid var(--line)',
+                borderRadius: 4,
+                fontSize: 12,
+                background: columnsOpen ? 'var(--accent-bg)' : 'var(--raised)',
+                color: columnsOpen ? 'var(--accent)' : 'var(--text)',
+              }}
+              aria-expanded={columnsOpen}
+              onClick={() => setColumnsOpen((v) => !v)}
+            >
+              {t('library.columns')}
+            </button>
+          </div>
         }
       />
 
@@ -330,7 +589,10 @@ export const LibraryPanel: React.FC = () => {
               className="lib-source-select"
               aria-label={t('library.source')}
               value={activeProvider?.id ?? ''}
-              onChange={(e) => setProviderId(e.target.value)}
+              onChange={(e) => {
+                userSelectedProviderRef.current = true;
+                setProviderId(e.target.value);
+              }}
             >
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -349,6 +611,36 @@ export const LibraryPanel: React.FC = () => {
               if (scrollRef.current) scrollRef.current.scrollTop = 0;
             }}
           />
+        </div>
+
+        <div className="lib-scope-pills" role="group" aria-label={t('library.source')}>
+          <button
+            type="button"
+            className={`lib-scope-pill${scopeFilter === 'all' ? ' active' : ''}`}
+            data-scope-filter="all"
+            aria-pressed={scopeFilter === 'all'}
+            onClick={() => handleScopeSelect('all')}
+          >
+            {t('library.scopeAll')}
+          </button>
+          <button
+            type="button"
+            className={`lib-scope-pill${scopeFilter === 'project' ? ' active' : ''}`}
+            data-scope-filter="project"
+            aria-pressed={scopeFilter === 'project'}
+            onClick={() => handleScopeSelect('project')}
+          >
+            {t('library.scopeProject')}
+          </button>
+          <button
+            type="button"
+            className={`lib-scope-pill${scopeFilter === 'global' ? ' active' : ''}`}
+            data-scope-filter="global"
+            aria-pressed={scopeFilter === 'global'}
+            onClick={() => handleScopeSelect('global')}
+          >
+            {t('library.scopeGlobal')}
+          </button>
         </div>
 
         {groupBy.length > 0 && (
@@ -400,12 +692,11 @@ export const LibraryPanel: React.FC = () => {
                     const from = e.dataTransfer.getData(COL_MIME);
                     if (!from || from === fieldId || !columnOrder.includes(from)) return;
                     e.preventDefault();
-                    setColumnOrder((prev) => {
-                      const without = prev.filter((id) => id !== from);
-                      const targetIdx = without.indexOf(fieldId);
-                      without.splice(targetIdx, 0, from);
-                      return without;
-                    });
+                    const without = columnOrder.filter((id) => id !== from);
+                    const targetIdx = without.indexOf(fieldId);
+                    without.splice(targetIdx, 0, from);
+                    setColumnOrder(without);
+                    persistLibraryUi({ columnOrder: without });
                   }}
                 >
                   <span className="drag-grip" aria-hidden="true">⋮⋮</span>
@@ -413,12 +704,12 @@ export const LibraryPanel: React.FC = () => {
                     type="checkbox"
                     checked={visibleFields.has(fieldId)}
                     onChange={(e) => {
-                      setVisibleFields((prev) => {
-                        const next = new Set(prev);
-                        if (e.target.checked) next.add(fieldId);
-                        else next.delete(fieldId);
-                        return next;
-                      });
+                      const checked = e.target.checked;
+                      const next = new Set(visibleFields);
+                      if (checked) next.add(fieldId);
+                      else next.delete(fieldId);
+                      setVisibleFields(next);
+                      persistLibraryUi({ visibleFields: Array.from(next) });
                     }}
                   />
                   <span>{label}</span>
@@ -439,13 +730,12 @@ export const LibraryPanel: React.FC = () => {
                   aria-label={t('library.moveUp', { field: fieldId })}
                   disabled={idx === 0}
                   onClick={() => {
-                    setGroupBy((prev) => {
-                      const next = [...prev];
-                      const tmp = next[idx - 1];
-                      next[idx - 1] = next[idx];
-                      next[idx] = tmp;
-                      return next;
-                    });
+                    const next = [...groupBy];
+                    const tmp = next[idx - 1];
+                    next[idx - 1] = next[idx];
+                    next[idx] = tmp;
+                    setGroupBy(next);
+                    persistLibraryUi({ groupBy: next });
                   }}
                 >
                   ↑
@@ -453,7 +743,11 @@ export const LibraryPanel: React.FC = () => {
                 <button
                   type="button"
                   aria-label={t('library.removeLevel', { field: fieldId })}
-                  onClick={() => setGroupBy((prev) => prev.filter((g) => g !== fieldId))}
+                  onClick={() => {
+                    const next = groupBy.filter((g) => g !== fieldId);
+                    setGroupBy(next);
+                    persistLibraryUi({ groupBy: next });
+                  }}
                 >
                   ×
                 </button>
@@ -466,7 +760,9 @@ export const LibraryPanel: React.FC = () => {
               onChange={(e) => {
                 const chosen = e.target.value;
                 if (chosen && !groupBy.includes(chosen)) {
-                  setGroupBy((prev) => [...prev, chosen]);
+                  const next = [...groupBy, chosen];
+                  setGroupBy(next);
+                  persistLibraryUi({ groupBy: next });
                 }
               }}
             >

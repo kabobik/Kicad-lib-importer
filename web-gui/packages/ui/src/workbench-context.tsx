@@ -10,6 +10,7 @@ import React, {
 import { flushSync } from 'react-dom';
 import type {
   AppearanceState,
+  BaseLibraryResolver,
   DocumentRef,
   EngineAdapter,
   EngineOutlineItem,
@@ -38,13 +39,22 @@ import {
 } from '@kicad-web-gui/core';
 import { Icon } from './components/Icons';
 
+export type PreferencesDialogTab =
+  | 'editor'
+  | 'grid'
+  | 'routing'
+  | 'libraries'
+  | 'profile'
+  | 'colors'
+  | 'storage';
+
 export type DialogState =
   | { kind: 'none' }
   | { kind: 'open-project' }
   | { kind: 'open-file' }
   | { kind: 'command-palette' }
   | { kind: 'grid-options' }
-  | { kind: 'preferences' }
+  | { kind: 'preferences'; initialTab?: PreferencesDialogTab }
   | { kind: 'shortcuts' }
   | {
       kind: 'project-choice';
@@ -591,6 +601,50 @@ export function useWorkspaceHelpers() {
   );
 
   return { tabs, activeTab, activeEngine, activeProject, projects, engines };
+}
+
+export async function enrichLibraryPayload(
+  payload: KiCadLibraryPayload,
+  resolver?: BaseLibraryResolver,
+): Promise<KiCadLibraryPayload> {
+  if (!resolver) return payload;
+  let symbolData = payload.symbolData;
+  let footprintData = payload.footprintData;
+
+  const symKey = payload.symbolLibId || (!payload.footprintLibId ? payload.name : undefined);
+  if (symKey) {
+    if (resolver.resolveSymbolSexprWithTier) {
+      const res = await resolver.resolveSymbolSexprWithTier(symKey);
+      if (res && (res.tier === 'project' || res.tier === 'global' || !symbolData)) {
+        symbolData = res.sexpr;
+      }
+    } else {
+      const sexpr = await resolver.resolveSymbolSexpr(symKey);
+      if (sexpr && !symbolData) {
+        symbolData = sexpr;
+      }
+    }
+  }
+
+  const fpKey = payload.footprintLibId || (!payload.symbolLibId ? payload.name : undefined);
+  if (fpKey) {
+    if (resolver.resolveFootprintSexprWithTier) {
+      const res = await resolver.resolveFootprintSexprWithTier(fpKey);
+      if (res && (res.tier === 'project' || res.tier === 'global' || !footprintData)) {
+        footprintData = res.sexpr;
+      }
+    } else {
+      const sexpr = await resolver.resolveFootprintSexpr(fpKey);
+      if (sexpr && !footprintData) {
+        footprintData = sexpr;
+      }
+    }
+  }
+
+  if (symbolData === payload.symbolData && footprintData === payload.footprintData) {
+    return payload;
+  }
+  return { ...payload, symbolData, footprintData };
 }
 
 export { defaultCommandRegistry };

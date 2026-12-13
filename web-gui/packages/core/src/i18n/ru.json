@@ -61,6 +61,7 @@
     "gotoFp": "Открыть редактор посадочных мест",
     "updatePcbFromSch": "Обновить плату из схемы",
     "preferences": "Параметры…",
+    "manageLibraries": "Управление библиотеками…",
     "shortcuts": "Сочетания клавиш…",
     "switchLocale": "Переключить язык (EN / RU)"
   },
@@ -159,7 +160,11 @@
     "place": "Разместить",
     "noMatches": "Совпадений нет",
     "libraryEntry": "Библиотечная запись",
-    "footprint": "Футпринт"
+    "footprint": "Футпринт",
+    "manageLibraries": "Управление библиотеками",
+    "scopeAll": "Все",
+    "scopeProject": "Проект",
+    "scopeGlobal": "Глобальные"
   },
   "appearance": {
     "title": "Внешний вид",
@@ -311,7 +316,11 @@
     "tabGrid": "Сетка",
     "tabEditor": "Редактор и ввод",
     "tabRouting": "Трассировка",
+    "tabLibraries": "Библиотеки",
     "tabProfile": "Профиль и хранение",
+    "menuBarMode": "Режим панели меню",
+    "menuBarCompact": "Компактное (☰)",
+    "menuBarClassic": "Классическое",
     "editorLabel": "Редактор",
     "gridVisible": "Показывать сетку",
     "gridStep": "Шаг сетки (мм)",
@@ -378,7 +387,23 @@
     "resetBtn": "Сбросить по умолчанию",
     "resetConfirmPrompt": "Сбросить все настройки к значениям по умолчанию?",
     "resetConfirmBtn": "Подтвердить сброс",
-    "resetDone": "Настройки сброшены к значениям по умолчанию."
+    "resetDone": "Настройки сброшены к значениям по умолчанию.",
+    "projectLibrariesHeading": "Библиотеки проекта",
+    "projectLibrariesEmpty": "Библиотеки символов и футпринтов проекта не обнаружены.",
+    "globalLibrariesHeading": "Глобальные библиотеки",
+    "globalLibrariesEmpty": "Глобальные библиотеки пока не добавлены.",
+    "addLibraryFolder": "+ Добавить папку библиотек",
+    "addLibraryFiles": "+ Добавить файлы библиотек",
+    "libSourceEnabled": "Включена",
+    "libSourceReindex": "Переиндексировать",
+    "libSourceRemove": "Удалить",
+    "libSourceItems": "{count} элем.",
+    "libStatusReady": "Готово",
+    "libStatusNeedsReconnect": "Требуется переподключение",
+    "libStatusIndexing": "Индексация…",
+    "libStatusError": "Ошибка",
+    "libStatusDisabled": "Отключена",
+    "libDblStageNote": "Метаданные распознаны (SQLite-запросы в этапе 2D)"
   },
   "errors": {
     "vfsInvalidPath": "Недопустимый путь файла в проекте: {path}",

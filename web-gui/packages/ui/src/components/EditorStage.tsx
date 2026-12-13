@@ -3,7 +3,7 @@ import { useTaskStore, useWorkspaceStore } from '@kicad-web-gui/core';
 import { BreadcrumbBar } from './BreadcrumbBar';
 import { FileTypeIcon, Icon } from './Icons';
 import { ToolDock } from './ToolDock';
-import { useI18n, useWorkbench } from '../workbench-context';
+import { enrichLibraryPayload, useI18n, useWorkbench } from '../workbench-context';
 
 const PART_MIME = 'application/x-kicad-workbench-part';
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -111,7 +111,8 @@ export const EditorStage: React.FC<EditorStageProps> = ({ previewFile, onClearPr
     if (!provider) return;
 
     try {
-      const payload = await provider.resolvePayload(parsed.recordId);
+      const rawPayload = await provider.resolvePayload(parsed.recordId);
+      const payload = await enrichLibraryPayload(rawPayload, services?.baseLibraryResolver);
       const rect = stageHostRef.current?.getBoundingClientRect();
       const vx = rect ? e.clientX - rect.left : 0;
       const vy = rect ? e.clientY - rect.top : 0;

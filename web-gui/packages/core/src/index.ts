@@ -8,6 +8,7 @@ export * from './commands.js';
 export * from './profile.js';
 export * from './kicad-profile-importer.js';
 export * from './kicad-config-mapper.js';
+export * from './kicad-sexpr-preview.js';
 export * from './stores/layout-store.js';
 export * from './stores/task-store.js';
 export * from './stores/workbench-store.js';

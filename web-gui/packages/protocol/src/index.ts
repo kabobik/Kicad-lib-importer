@@ -387,11 +387,53 @@ export interface ProjectArchiveExporter {
 
 export type EngineFactory = (kind: EditorKind) => EngineAdapter;
 
+export type LibrarySourceKind = 'kicad_sym' | 'kicad_pretty' | 'folder' | 'sqlite_dbl' | 'http';
+export type LibrarySourceScope = 'project' | 'global';
+export type LibrarySourceStatus = 'ready' | 'needs_reconnect' | 'indexing' | 'error' | 'disabled';
+
+export interface LibrarySourceConfig {
+  id: string;
+  name: string;
+  kind: LibrarySourceKind;
+  scope: LibrarySourceScope;
+  enabled: boolean;
+  location?: string;
+  itemCount?: number;
+  updatedAt?: string;
+  status?: LibrarySourceStatus;
+  error?: string;
+  readonly?: boolean;
+}
+
+export interface BaseLibraryResolver {
+  resolveSymbolSexpr(libId: string): Promise<string | null>;
+  resolveFootprintSexpr(libId: string): Promise<string | null>;
+  resolveSymbolSexprWithTier?(
+    libId: string,
+  ): Promise<{ sexpr: string; tier: 'project' | 'global' | 'standard' } | null>;
+  resolveFootprintSexprWithTier?(
+    libId: string,
+  ): Promise<{ sexpr: string; tier: 'project' | 'global' | 'standard' } | null>;
+}
+
+export interface LibraryManagerService {
+  getSources(): LibrarySourceConfig[];
+  subscribe?(listener: () => void): () => void;
+  addFolderFromPicker?(): Promise<LibrarySourceConfig[]>;
+  addFilesFromPicker?(): Promise<LibrarySourceConfig[]>;
+  addFilesFromInput?(files: FileList | File[]): Promise<LibrarySourceConfig[]>;
+  setSourceEnabled(id: string, enabled: boolean): Promise<void>;
+  removeSource(id: string): Promise<void>;
+  reindexSource(id: string): Promise<void>;
+}
+
 export interface WorkspaceServices {
   engineFactory: EngineFactory;
   archiveExporter?: ProjectArchiveExporter;
   workspaceProviders: WorkspaceProvider[];
   libraryProviders: LibraryProvider[];
+  baseLibraryResolver?: BaseLibraryResolver;
+  libraryManager?: LibraryManagerService;
   profileProvider?: ProfileProvider;
   connectLocalProfileDir?: () => Promise<void>;
 }
@@ -411,7 +453,16 @@ export interface LibraryRecord {
   symbolLibId?: string;
   footprintLibId?: string;
   fields: Record<string, string>;
+  scope?: 'project' | 'global' | 'standard' | 'host';
+  sourceId?: string;
+  sourceName?: string;
+  itemKind?: 'symbol' | 'footprint' | 'part';
+  symbolSexpr?: string;
+  footprintSexpr?: string;
 }
+
+export type LibraryItem = LibraryRecord;
+export type LibraryPart = LibraryRecord;
 
 export interface KiCadLibraryPayload {
   recordId: string;
@@ -539,8 +590,19 @@ export interface AppearanceProfileSettings {
   customColors?: Record<string, string>;
 }
 
+export type MenuBarMode = 'compact' | 'classic';
+export type LibraryScopeFilter = 'all' | 'project' | 'global';
+
+export interface LibraryUiProfileSettings {
+  visibleFields?: string[];
+  columnOrder?: string[];
+  groupBy?: string[];
+  scopeFilter?: LibraryScopeFilter;
+}
+
 export interface UiProfileSettings {
   locale?: 'en' | 'ru';
+  menuBarMode?: MenuBarMode;
   layout?: {
     leftOpen?: boolean;
     rightOpen?: boolean;
@@ -548,6 +610,7 @@ export interface UiProfileSettings {
     rightWidth?: number;
   };
   libraryColumns?: Record<string, boolean>;
+  library?: LibraryUiProfileSettings;
 }
 
 export interface UserProfileV1 {
@@ -564,6 +627,7 @@ export interface UserProfileV1 {
   appearance: AppearanceProfileSettings;
   hotkeys: Record<string, string>;
   ui: UiProfileSettings;
+  libraries: LibrarySourceConfig[];
 }
 
 export interface ProfileImportReport {

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useLayoutStore, useWorkspaceStore } from '@kicad-web-gui/core';
+import { useLayoutStore, useProfileStore, useWorkspaceStore } from '@kicad-web-gui/core';
 import { Icon } from './Icons';
 import { useI18n, useWorkbench } from '../workbench-context';
 
@@ -23,6 +23,8 @@ export const MenuBar: React.FC = () => {
   const activeLeftPanel = useLayoutStore((s) => s.activeLeftPanel);
   const activeRightPanel = useLayoutStore((s) => s.activeRightPanel);
   const toggleSide = useLayoutStore((s) => s.toggleSide);
+  const menuBarMode = useProfileStore((s) => s.profile.ui.menuBarMode ?? 'compact');
+  const isCompactMode = menuBarMode === 'compact';
 
   // Subscribe to workspace state changes for menu enablement/checkmarks
   useWorkspaceStore((s) => s.activeTabId);
@@ -30,6 +32,7 @@ export const MenuBar: React.FC = () => {
 
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [compactOpen, setCompactOpen] = useState(false);
+  const [openedFromCompact, setOpenedFromCompact] = useState(false);
   const [popupPos, setPopupPos] = useState<{ left: number; top: number }>({ left: 8, top: 48 });
   const [cmdTick, setCmdTick] = useState(0);
 
@@ -161,6 +164,7 @@ export const MenuBar: React.FC = () => {
         labelKey: 'menu.settings',
         items: [
           { id: 'settings.preferences', labelKey: 'commands.preferences', shortcut: 'Ctrl+,' },
+          { id: 'settings.manageLibraries', labelKey: 'commands.manageLibraries' },
           { id: 'view.gridOptions', labelKey: 'commands.gridOptions' },
           { id: 'settings.switchLocale', labelKey: 'commands.switchLocale' },
         ],
@@ -181,15 +185,22 @@ export const MenuBar: React.FC = () => {
     [menus, openMenuId],
   );
 
-  const openMenuAt = (menuId: string, anchor: HTMLElement | null) => {
+  useEffect(() => {
+    setOpenMenuId(null);
     setCompactOpen(false);
+    setOpenedFromCompact(false);
+  }, [menuBarMode]);
+
+  const openMenuAt = (menuId: string, anchor: HTMLElement | null, fromCompact = false) => {
+    setCompactOpen(false);
+    setOpenedFromCompact(fromCompact);
     setOpenMenuId(menuId);
     if (anchor) {
       const rect = anchor.getBoundingClientRect();
       const maxLeft = typeof window !== 'undefined' ? Math.max(4, window.innerWidth - 230) : rect.left;
       setPopupPos({
         left: Math.max(4, Math.min(rect.left, maxLeft)),
-        top: rect.bottom + 3,
+        top: (rect.bottom > 0 ? rect.bottom : 45) + 3,
       });
     }
   };
@@ -201,9 +212,16 @@ export const MenuBar: React.FC = () => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (popupRef.current?.contains(target)) return;
-      if (target.closest('[data-menu]') || target.closest('#compact-menu')) return;
+      if (
+        target.closest('[data-menu]') ||
+        target.closest('#compact-menu') ||
+        target.closest('#menu-compact-trigger')
+      ) {
+        return;
+      }
       setOpenMenuId(null);
       setCompactOpen(false);
+      setOpenedFromCompact(false);
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -211,12 +229,14 @@ export const MenuBar: React.FC = () => {
         e.preventDefault();
         setOpenMenuId(null);
         setCompactOpen(false);
+        setOpenedFromCompact(false);
       }
     };
 
     const handleResize = () => {
       setOpenMenuId(null);
       setCompactOpen(false);
+      setOpenedFromCompact(false);
     };
 
     document.addEventListener('pointerdown', handlePointerDown);
@@ -241,20 +261,55 @@ export const MenuBar: React.FC = () => {
     } else if (e.key === 'ArrowUp' && buttons.length > 0) {
       e.preventDefault();
       buttons[(idx - 1 + buttons.length) % buttons.length]?.focus();
+    } else if (e.key === 'ArrowRight' && compactOpen && idx >= 0 && menus[idx]) {
+      e.preventDefault();
+      openMenuAt(menus[idx].id, compactRef.current, true);
+    } else if (e.key === 'ArrowLeft' && openMenuId && (isCompactMode || openedFromCompact)) {
+      e.preventDefault();
+      setOpenMenuId(null);
+      setOpenedFromCompact(false);
+      setCompactOpen(true);
     } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && openMenuId) {
       e.preventDefault();
       const mIdx = menus.findIndex((m) => m.id === openMenuId);
       if (mIdx >= 0) {
         const next = menus[(mIdx + (e.key === 'ArrowRight' ? 1 : -1) + menus.length) % menus.length];
-        if (next) openMenuAt(next.id, menuRefs.current[next.id] ?? null);
+        if (next) {
+          openMenuAt(
+            next.id,
+            menuRefs.current[next.id] ?? compactRef.current ?? null,
+            openedFromCompact,
+          );
+        }
       }
     }
   };
 
   const brandName = hostConfig.appName || t('app.defaultName');
 
+  const handleCompactToggle = () => {
+    if (compactOpen || openMenuId) {
+      setOpenMenuId(null);
+      setCompactOpen(false);
+      setOpenedFromCompact(false);
+      return;
+    }
+    if (compactRef.current) {
+      const rect = compactRef.current.getBoundingClientRect();
+      setPopupPos({
+        left: Math.max(4, rect.left),
+        top: (rect.bottom > 0 ? rect.bottom : 45) + 3,
+      });
+    }
+    setOpenedFromCompact(false);
+    setCompactOpen(true);
+  };
+
   return (
-    <header className="menu-bar">
+    <header
+      className={isCompactMode ? 'menu-bar menu-bar-compact' : 'menu-bar'}
+      data-menu-bar-mode={menuBarMode}
+    >
       <div className="brand" aria-label={brandName}>
         <span className="brand-mark">
           <Icon name="brand" />
@@ -262,58 +317,71 @@ export const MenuBar: React.FC = () => {
         <b>{brandName}</b>
       </div>
 
-      <button
-        ref={compactRef}
-        id="compact-menu"
-        type="button"
-        className="icon-button compact-menu"
-        title={t('menu.mainMenu')}
-        aria-label={t('menu.mainMenu')}
-        aria-expanded={compactOpen}
-        onClick={() => {
-          setOpenMenuId(null);
-          if (compactRef.current) {
-            const rect = compactRef.current.getBoundingClientRect();
-            setPopupPos({ left: Math.max(4, rect.left), top: rect.bottom + 3 });
-          }
-          setCompactOpen((v) => !v);
-        }}
-      >
-        <Icon name="menu" />
-      </button>
+      {isCompactMode ? (
+        <button
+          ref={compactRef}
+          id="menu-compact-trigger"
+          type="button"
+          className="icon-button compact-menu"
+          title={t('menu.mainMenu')}
+          aria-label={t('menu.mainMenu')}
+          aria-haspopup="menu"
+          aria-expanded={compactOpen || Boolean(activeMenu)}
+          onClick={handleCompactToggle}
+        >
+          <Icon name="menu" />
+        </button>
+      ) : (
+        <React.Fragment>
+          <button
+            ref={compactRef}
+            id="compact-menu"
+            type="button"
+            className="icon-button compact-menu"
+            title={t('menu.mainMenu')}
+            aria-label={t('menu.mainMenu')}
+            aria-haspopup="menu"
+            aria-expanded={compactOpen || Boolean(activeMenu)}
+            onClick={handleCompactToggle}
+          >
+            <Icon name="menu" />
+          </button>
 
-      <nav id="main-menu" aria-label={t('menu.mainMenu')}>
-        {menus.map((menu) => {
-          const isOpen = openMenuId === menu.id;
-          return (
-            <button
-              key={menu.id}
-              ref={(el) => {
-                menuRefs.current[menu.id] = el;
-              }}
-              type="button"
-              className="menu-item"
-              data-menu={menu.id}
-              aria-haspopup="menu"
-              aria-expanded={isOpen}
-              onClick={(e) => {
-                if (isOpen) {
-                  setOpenMenuId(null);
-                } else {
-                  openMenuAt(menu.id, e.currentTarget);
-                }
-              }}
-              onPointerEnter={(e) => {
-                if (openMenuId && openMenuId !== menu.id) {
-                  openMenuAt(menu.id, e.currentTarget);
-                }
-              }}
-            >
-              {t(menu.labelKey)}
-            </button>
-          );
-        })}
-      </nav>
+          <nav id="main-menu" aria-label={t('menu.mainMenu')}>
+            {menus.map((menu) => {
+              const isOpen = openMenuId === menu.id;
+              return (
+                <button
+                  key={menu.id}
+                  ref={(el) => {
+                    menuRefs.current[menu.id] = el;
+                  }}
+                  type="button"
+                  className="menu-item"
+                  data-menu={menu.id}
+                  aria-haspopup="menu"
+                  aria-expanded={isOpen}
+                  onClick={(e) => {
+                    if (isOpen) {
+                      setOpenMenuId(null);
+                      setOpenedFromCompact(false);
+                    } else {
+                      openMenuAt(menu.id, e.currentTarget, false);
+                    }
+                  }}
+                  onPointerEnter={(e) => {
+                    if (openMenuId && openMenuId !== menu.id) {
+                      openMenuAt(menu.id, e.currentTarget, false);
+                    }
+                  }}
+                >
+                  {t(menu.labelKey)}
+                </button>
+              );
+            })}
+          </nav>
+        </React.Fragment>
+      )}
 
       <div className="top-controls">
         <button
@@ -371,12 +439,32 @@ export const MenuBar: React.FC = () => {
                 type="button"
                 className="pop-entry"
                 role="menuitem"
-                onClick={() => openMenuAt(m.id, compactRef.current)}
+                data-compact-group={m.id}
+                onClick={() => openMenuAt(m.id, compactRef.current, true)}
               >
                 <span>{t(m.labelKey)}</span>
                 <small>▸</small>
               </button>
             ))}
+
+          {activeMenu && (isCompactMode || openedFromCompact) && (
+            <React.Fragment>
+              <button
+                type="button"
+                className="pop-entry pop-back"
+                role="menuitem"
+                data-action="menu-back"
+                onClick={() => {
+                  setOpenMenuId(null);
+                  setOpenedFromCompact(false);
+                  setCompactOpen(true);
+                }}
+              >
+                <span>‹ {t('menu.mainMenu')}</span>
+              </button>
+              <hr />
+            </React.Fragment>
+          )}
 
           {activeMenu &&
             activeMenu.items.map((item, idx) => {
@@ -398,6 +486,7 @@ export const MenuBar: React.FC = () => {
                   onClick={() => {
                     setOpenMenuId(null);
                     setCompactOpen(false);
+                    setOpenedFromCompact(false);
                     void commands.execute(item.id);
                   }}
                 >

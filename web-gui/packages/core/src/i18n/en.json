@@ -61,6 +61,7 @@
     "gotoFp": "Open Footprint Editor",
     "updatePcbFromSch": "Update PCB from Schematic",
     "preferences": "Preferences…",
+    "manageLibraries": "Manage Libraries…",
     "shortcuts": "Keyboard Shortcuts…",
     "switchLocale": "Switch Language (EN / RU)"
   },
@@ -159,7 +160,11 @@
     "place": "Place",
     "noMatches": "No matches",
     "libraryEntry": "Library entry",
-    "footprint": "Footprint"
+    "footprint": "Footprint",
+    "manageLibraries": "Manage Libraries",
+    "scopeAll": "All",
+    "scopeProject": "Project",
+    "scopeGlobal": "Global"
   },
   "appearance": {
     "title": "Appearance",
@@ -311,7 +316,11 @@
     "tabGrid": "Grid",
     "tabEditor": "Editor & Input",
     "tabRouting": "Routing",
+    "tabLibraries": "Libraries",
     "tabProfile": "Profile & Storage",
+    "menuBarMode": "Menu bar mode",
+    "menuBarCompact": "Compact (☰)",
+    "menuBarClassic": "Classic",
     "editorLabel": "Editor",
     "gridVisible": "Show grid",
     "gridStep": "Grid step (mm)",
@@ -378,7 +387,23 @@
     "resetBtn": "Reset to Defaults",
     "resetConfirmPrompt": "Reset all preferences to defaults?",
     "resetConfirmBtn": "Confirm Reset",
-    "resetDone": "Preferences reset to defaults."
+    "resetDone": "Preferences reset to defaults.",
+    "projectLibrariesHeading": "Project Libraries",
+    "projectLibrariesEmpty": "No project symbol or footprint libraries detected.",
+    "globalLibrariesHeading": "Global Libraries",
+    "globalLibrariesEmpty": "No global libraries configured yet.",
+    "addLibraryFolder": "+ Add Library Folder",
+    "addLibraryFiles": "+ Add Library Files",
+    "libSourceEnabled": "Enabled",
+    "libSourceReindex": "Re-index",
+    "libSourceRemove": "Remove",
+    "libSourceItems": "{count} items",
+    "libStatusReady": "Ready",
+    "libStatusNeedsReconnect": "Needs reconnect",
+    "libStatusIndexing": "Indexing…",
+    "libStatusError": "Error",
+    "libStatusDisabled": "Disabled",
+    "libDblStageNote": "Metadata indexed (SQLite querying in Stage 2D)"
   },
   "errors": {
     "vfsInvalidPath": "Invalid project file path: {path}",

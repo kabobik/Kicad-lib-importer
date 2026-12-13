@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CursorStyle,
   DisplayUnits,
@@ -6,7 +6,10 @@ import type {
   EditorKind,
   EditorProfileSettings,
   GridStyle,
+  LibrarySourceConfig,
+  LibrarySourceKind,
   MagneticOption,
+  MenuBarMode,
   ProfileImportReport,
   ProfileProviderKind,
   ProjectSummary,
@@ -23,7 +26,12 @@ import {
   useWorkspaceStore,
 } from '@kicad-web-gui/core';
 import { FileTypeIcon, Icon } from './Icons';
-import { useI18n, useWorkbench } from '../workbench-context';
+import {
+  WorkbenchContext,
+  type PreferencesDialogTab,
+  useI18n,
+  useWorkbench,
+} from '../workbench-context';
 
 const GRID_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 1.27, 2.54];
 
@@ -511,7 +519,42 @@ const OpenFileDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }) =
   );
 };
 
-type PreferencesTabId = 'grid' | 'editor' | 'routing' | 'profile';
+export type PreferencesTabId = 'grid' | 'editor' | 'routing' | 'libraries' | 'profile';
+
+export interface PreferencesDialogProps {
+  initialTab?: PreferencesDialogTab;
+  onClose?: () => void;
+}
+
+function normalizePreferencesTab(initialTab?: PreferencesDialogTab): PreferencesTabId {
+  if (initialTab === 'colors') return 'editor';
+  if (initialTab === 'storage') return 'profile';
+  if (
+    initialTab === 'grid' ||
+    initialTab === 'editor' ||
+    initialTab === 'routing' ||
+    initialTab === 'libraries' ||
+    initialTab === 'profile'
+  ) {
+    return initialTab;
+  }
+  return 'grid';
+}
+
+function libKindBadge(kind: LibrarySourceKind): string {
+  switch (kind) {
+    case 'kicad_sym':
+      return 'SYM';
+    case 'kicad_pretty':
+      return 'FP';
+    case 'folder':
+      return 'FOLDER';
+    case 'sqlite_dbl':
+      return 'DBL';
+    case 'http':
+      return 'HTTP';
+  }
+}
 
 const EDITOR_KINDS: readonly EditorKind[] = ['sch', 'pcb', 'sym', 'fp'];
 
@@ -534,9 +577,13 @@ async function readBrowserFileBytes(file: File): Promise<Uint8Array> {
   return new Uint8Array();
 }
 
-const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+const PreferencesDialogContent: React.FC<{
+  initialTab?: PreferencesDialogTab;
+  onClose: () => void;
+}> = ({ initialTab, onClose }) => {
   const { t, fmtNum } = useI18n();
-  const { activeTab } = useWorkbench();
+  const workbench = useContext(WorkbenchContext);
+  const activeTab = workbench?.activeTab ?? null;
 
   const profile = useProfileStore((s) => s.profile);
   const provider = useProfileStore((s) => s.provider);
@@ -547,8 +594,10 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
   const replaceProfile = useProfileStore((s) => s.replaceProfile);
   const resetProfile = useProfileStore((s) => s.resetProfile);
   const services = useWorkspaceStore((s) => s.services);
+  const libraryManager = services?.libraryManager;
 
-  const [tab, setTab] = useState<PreferencesTabId>('grid');
+  const [tab, setTab] = useState<PreferencesTabId>(() => normalizePreferencesTab(initialTab));
+  const [libVersion, setLibVersion] = useState(0);
   const [editorKind, setEditorKind] = useState<EditorKind>(activeTab?.kind ?? 'pcb');
   const [stepDraft, setStepDraft] = useState<string>(() =>
     String(profile.editors[activeTab?.kind ?? 'pcb'].grid.stepMm),
@@ -558,11 +607,25 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
   );
   const [importReport, setImportReport] = useState<ProfileImportReport | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [libErrorMsg, setLibErrorMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const libFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const libFolderInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (initialTab !== undefined) {
+      setTab(normalizePreferencesTab(initialTab));
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (!libraryManager?.subscribe) return;
+    return libraryManager.subscribe(() => setLibVersion((v) => v + 1));
+  }, [libraryManager]);
 
   const editorSettings = profile.editors[editorKind];
   const grid = editorSettings.grid;
@@ -574,6 +637,162 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
   useEffect(() => {
     setMinSpacingDraft(String(grid.minSpacingPx));
   }, [editorKind, grid.minSpacingPx]);
+
+  const allLibrarySources = useMemo<LibrarySourceConfig[]>(() => {
+    void libVersion;
+    if (libraryManager) {
+      return libraryManager.getSources();
+    }
+    return profile.libraries;
+  }, [libraryManager, libVersion, profile.libraries]);
+
+  const projectLibrarySources = useMemo(
+    () => allLibrarySources.filter((s) => s.scope === 'project'),
+    [allLibrarySources],
+  );
+  const globalLibrarySources = useMemo(
+    () => allLibrarySources.filter((s) => s.scope === 'global'),
+    [allLibrarySources],
+  );
+
+  const syncGlobalSourcesToProfile = () => {
+    if (!libraryManager) return;
+    const globals = libraryManager.getSources().filter((s) => s.scope === 'global');
+    useProfileStore.getState().updateProfile({ libraries: globals });
+  };
+
+  const libStatusInfo = (src: LibrarySourceConfig): { label: string; className: string } => {
+    const status = !src.enabled ? 'disabled' : (src.status ?? 'ready');
+    switch (status) {
+      case 'needs_reconnect':
+        return { label: t('preferences.libStatusNeedsReconnect'), className: 'needs-reconnect' };
+      case 'indexing':
+        return { label: t('preferences.libStatusIndexing'), className: 'indexing' };
+      case 'error':
+        return { label: t('preferences.libStatusError'), className: 'error' };
+      case 'disabled':
+        return { label: t('preferences.libStatusDisabled'), className: 'disabled' };
+      case 'ready':
+      default:
+        return { label: t('preferences.libStatusReady'), className: 'ready' };
+    }
+  };
+
+  const handleAddLibraryFolder = async () => {
+    setLibErrorMsg(null);
+    if (
+      libraryManager?.addFolderFromPicker &&
+      typeof window !== 'undefined' &&
+      'showDirectoryPicker' in window
+    ) {
+      setBusyAction(true);
+      try {
+        await libraryManager.addFolderFromPicker();
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setLibErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    libFolderInputRef.current?.click();
+  };
+
+  const handleAddLibraryFiles = async () => {
+    setLibErrorMsg(null);
+    if (
+      libraryManager?.addFilesFromPicker &&
+      typeof window !== 'undefined' &&
+      'showOpenFilePicker' in window
+    ) {
+      setBusyAction(true);
+      try {
+        await libraryManager.addFilesFromPicker();
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setLibErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    libFilesInputRef.current?.click();
+  };
+
+  const handleLibraryInputChange = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !libraryManager?.addFilesFromInput) return;
+    setLibErrorMsg(null);
+    setBusyAction(true);
+    try {
+      await libraryManager.addFilesFromInput(fileList);
+      syncGlobalSourcesToProfile();
+    } catch (err) {
+      setLibErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleToggleLibrarySource = async (src: LibrarySourceConfig, enabled: boolean) => {
+    setLibErrorMsg(null);
+    if (libraryManager) {
+      setBusyAction(true);
+      try {
+        await libraryManager.setSourceEnabled(src.id, enabled);
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        setLibErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    updateProfile({
+      libraries: profile.libraries.map((item) =>
+        item.id === src.id
+          ? { ...item, enabled, status: enabled ? 'ready' : 'disabled' }
+          : item,
+      ),
+    });
+  };
+
+  const handleReindexLibrarySource = async (src: LibrarySourceConfig) => {
+    if (!libraryManager) return;
+    setLibErrorMsg(null);
+    setBusyAction(true);
+    try {
+      await libraryManager.reindexSource(src.id);
+      syncGlobalSourcesToProfile();
+    } catch (err) {
+      setLibErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRemoveLibrarySource = async (src: LibrarySourceConfig) => {
+    setLibErrorMsg(null);
+    if (libraryManager) {
+      setBusyAction(true);
+      try {
+        await libraryManager.removeSource(src.id);
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        setLibErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    updateProfile({
+      libraries: profile.libraries.filter((item) => item.id !== src.id),
+    });
+  };
 
   const editorLabel = (kind: EditorKind): string => {
     switch (kind) {
@@ -696,6 +915,7 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
         <button
           type="button"
           role="tab"
+          data-pref-tab="grid"
           aria-selected={tab === 'grid'}
           className={`pref-tab${tab === 'grid' ? ' active' : ''}`}
           onClick={() => setTab('grid')}
@@ -705,6 +925,7 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
         <button
           type="button"
           role="tab"
+          data-pref-tab="editor"
           aria-selected={tab === 'editor'}
           className={`pref-tab${tab === 'editor' ? ' active' : ''}`}
           onClick={() => setTab('editor')}
@@ -714,6 +935,7 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
         <button
           type="button"
           role="tab"
+          data-pref-tab="routing"
           aria-selected={tab === 'routing'}
           className={`pref-tab${tab === 'routing' ? ' active' : ''}`}
           onClick={() => setTab('routing')}
@@ -723,6 +945,17 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
         <button
           type="button"
           role="tab"
+          data-pref-tab="libraries"
+          aria-selected={tab === 'libraries'}
+          className={`pref-tab${tab === 'libraries' ? ' active' : ''}`}
+          onClick={() => setTab('libraries')}
+        >
+          {t('preferences.tabLibraries')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-pref-tab="profile"
           aria-selected={tab === 'profile'}
           className={`pref-tab${tab === 'profile' ? ' active' : ''}`}
           onClick={() => setTab('profile')}
@@ -903,6 +1136,27 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
               </select>
             </label>
 
+            <label className="pref-row">
+              <span>{t('preferences.menuBarMode')}</span>
+              <select
+                aria-label={t('preferences.menuBarMode')}
+                data-pref-control="menu-bar-mode"
+                value={profile.ui.menuBarMode ?? 'compact'}
+                onChange={(e) =>
+                  updateProfile({
+                    ui: {
+                      menuBarMode: (e.target.value === 'classic'
+                        ? 'classic'
+                        : 'compact') as MenuBarMode,
+                    },
+                  })
+                }
+              >
+                <option value="compact">{t('preferences.menuBarCompact')}</option>
+                <option value="classic">{t('preferences.menuBarClassic')}</option>
+              </select>
+            </label>
+
             <div className="prop-heading pref-heading">{t('preferences.inputHeading')}</div>
 
             <label className="pref-row pref-check">
@@ -1068,6 +1322,177 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
               />
               <span>{t('preferences.padNumbers')}</span>
             </label>
+          </div>
+        )}
+
+        {tab === 'libraries' && (
+          <div className="pref-section" role="tabpanel">
+            <section data-lib-section="project">
+              <div className="prop-heading pref-heading">
+                {t('preferences.projectLibrariesHeading')}
+              </div>
+              {projectLibrarySources.length === 0 ? (
+                <p className="pref-hint">{t('preferences.projectLibrariesEmpty')}</p>
+              ) : (
+                <div className="pref-lib-list">
+                  {projectLibrarySources.map((src) => (
+                    <div key={src.id} className="pref-lib-card" data-lib-source-id={src.id}>
+                      <div className="pref-lib-main">
+                        <div className="pref-lib-title">
+                          <strong>{src.name}</strong>
+                          <span className="pref-lib-kind">{libKindBadge(src.kind)}</span>
+                          <span className="pref-lib-count">
+                            {t('preferences.libSourceItems', { count: src.itemCount ?? 0 })}
+                          </span>
+                        </div>
+                        {src.location && (
+                          <div className="pref-lib-meta">{src.location}</div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section data-lib-section="global">
+              <div className="prop-heading pref-heading">
+                {t('preferences.globalLibrariesHeading')}
+              </div>
+
+              <div className="pref-actions-row">
+                <button
+                  type="button"
+                  className="pref-btn"
+                  data-action="add-lib-folder"
+                  disabled={busyAction}
+                  onClick={() => void handleAddLibraryFolder()}
+                >
+                  <Icon name="folderPlus" />
+                  <span>{t('preferences.addLibraryFolder')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="pref-btn"
+                  data-action="add-lib-files"
+                  disabled={busyAction}
+                  onClick={() => void handleAddLibraryFiles()}
+                >
+                  <Icon name="files" />
+                  <span>{t('preferences.addLibraryFiles')}</span>
+                </button>
+              </div>
+
+              <input
+                ref={libFilesInputRef}
+                data-pref-lib-input="files"
+                type="file"
+                multiple
+                accept=".kicad_sym,.kicad_mod,.kicad_dbl"
+                hidden
+                onChange={(e) => {
+                  void handleLibraryInputChange(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={(el) => {
+                  libFolderInputRef.current = el;
+                  if (el) {
+                    el.setAttribute('webkitdirectory', '');
+                    el.setAttribute('directory', '');
+                  }
+                }}
+                data-pref-lib-input="folder"
+                type="file"
+                multiple
+                hidden
+                onChange={(e) => {
+                  void handleLibraryInputChange(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+
+              {libErrorMsg && (
+                <p className="pref-status error" role="alert">
+                  {libErrorMsg}
+                </p>
+              )}
+
+              {globalLibrarySources.length === 0 ? (
+                <p className="pref-hint">{t('preferences.globalLibrariesEmpty')}</p>
+              ) : (
+                <div className="pref-lib-list">
+                  {globalLibrarySources.map((src) => {
+                    const status = libStatusInfo(src);
+                    return (
+                      <div key={src.id} className="pref-lib-card" data-lib-source-id={src.id}>
+                        <div className="pref-lib-main">
+                          <div className="pref-lib-title">
+                            <strong>{src.name}</strong>
+                            <span className="pref-lib-kind">{libKindBadge(src.kind)}</span>
+                            <span className="pref-lib-count">
+                              {t('preferences.libSourceItems', { count: src.itemCount ?? 0 })}
+                            </span>
+                            <span className={`pref-lib-status ${status.className}`}>
+                              {status.label}
+                            </span>
+                          </div>
+                          {src.location && (
+                            <div className="pref-lib-meta">{src.location}</div>
+                          )}
+                          {src.kind === 'sqlite_dbl' && (
+                            <div className="pref-lib-note">
+                              {t('preferences.libDblStageNote')}
+                            </div>
+                          )}
+                          {src.error && (
+                            <div className="pref-lib-error" role="alert">
+                              {src.error}
+                            </div>
+                          )}
+                        </div>
+                        <div className="pref-lib-actions">
+                          <label className="pref-switch" title={t('preferences.libSourceEnabled')}>
+                            <input
+                              type="checkbox"
+                              role="switch"
+                              aria-label={t('preferences.libSourceEnabled')}
+                              checked={src.enabled}
+                              disabled={busyAction}
+                              onChange={(e) =>
+                                void handleToggleLibrarySource(src, e.target.checked)
+                              }
+                            />
+                            <span>{t('preferences.libSourceEnabled')}</span>
+                          </label>
+                          {libraryManager && (
+                            <button
+                              type="button"
+                              className="pref-btn"
+                              data-action="reindex-lib-source"
+                              disabled={busyAction}
+                              onClick={() => void handleReindexLibrarySource(src)}
+                            >
+                              {t('preferences.libSourceReindex')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="pref-btn danger"
+                            data-action="remove-lib-source"
+                            disabled={busyAction}
+                            onClick={() => void handleRemoveLibrarySource(src)}
+                          >
+                            {t('preferences.libSourceRemove')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
 
@@ -1274,6 +1699,22 @@ const PreferencesDialogContent: React.FC<{ onClose: () => void }> = ({ onClose }
   );
 };
 
+export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
+  initialTab,
+  onClose = () => {},
+}) => {
+  const { t } = useI18n();
+  return (
+    <ModalFrame
+      title={t('dialogs.preferencesTitle')}
+      className="modal-preferences"
+      onClose={onClose}
+    >
+      <PreferencesDialogContent initialTab={initialTab} onClose={onClose} />
+    </ModalFrame>
+  );
+};
+
 export const Dialogs: React.FC = () => {
   const { t, fmtNum } = useI18n();
   const {
@@ -1342,13 +1783,10 @@ export const Dialogs: React.FC = () => {
 
   if (dialog.kind === 'preferences') {
     return (
-      <ModalFrame
-        title={t('dialogs.preferencesTitle')}
-        className="modal-preferences"
+      <PreferencesDialog
+        initialTab={dialog.initialTab}
         onClose={closeDialog}
-      >
-        <PreferencesDialogContent onClose={closeDialog} />
-      </ModalFrame>
+      />
     );
   }
 
