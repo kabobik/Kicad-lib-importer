@@ -1644,13 +1644,13 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
       act(() => {
         (dialogEl!.querySelector('[data-lib-format-filter="http"]') as HTMLButtonElement).click();
       });
-      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.querySelectorAll('tbody tr[data-lib-source-id]')).toHaveLength(1);
       expect(dialogEl!.textContent).toContain('CloudParts');
 
       act(() => {
         (dialogEl!.querySelector('[data-lib-format-filter="sqlite"]') as HTMLButtonElement).click();
       });
-      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.querySelectorAll('tbody tr[data-lib-source-id]')).toHaveLength(1);
       expect(dialogEl!.textContent).toContain('PartsSQL');
 
       act(() => {
@@ -1663,7 +1663,7 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
         searchInput.dispatchEvent(new Event('input', { bubbles: true }));
         searchInput.dispatchEvent(new Event('change', { bubbles: true }));
       });
-      expect(dialogEl!.querySelectorAll('tbody tr')).toHaveLength(1);
+      expect(dialogEl!.querySelectorAll('tbody tr[data-lib-source-id]')).toHaveLength(1);
       expect(dialogEl!.textContent).toContain('Extra');
 
       // Non-matching search shows emptyNoFilterMatches
@@ -1778,6 +1778,94 @@ describe('Stage 2C: Compact UX, S-expr Preview, Base Libraries & Strict UI Separ
         (dialogEl!.querySelector('.lib-mgr-footer button') as HTMLButtonElement).click();
       });
       expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('automatically groups imported folders by type and folder with alphabetical sorting and bulk group actions', async () => {
+      const cache = new IndexedDbLibraryCache();
+      const registry = new BaseLibraryRegistry({ cache });
+      const baseProvider = new BaseLibraryProvider(registry);
+
+      const makeSimpleSym = (symName: string) =>
+        `(kicad_symbol_lib (version 20251024) (symbol "${symName}" (property "Reference" "U" (at 0 0 0)) (property "Value" "${symName}" (at 0 0 0))))`;
+
+      await registry.addFilesFromInput([
+        makeFakeFile('Zeta.kicad_sym', makeSimpleSym('ZetaPart'), 'CompanyLibs/symbols/Zeta.kicad_sym'),
+        makeFakeFile('Alpha.kicad_sym', makeSimpleSym('AlphaPart'), 'CompanyLibs/symbols/Alpha.kicad_sym'),
+        makeFakeFile('R_0603.kicad_mod', SAMPLE_KICAD_MOD_SMD, 'CompanyLibs/footprints/SMD.pretty/R_0603.kicad_mod'),
+      ]);
+
+      // BaseLibraryProvider tags records with Kind & Folder and sorts alphabetically
+      const queried = await baseProvider.query({});
+      const globalRecords = queried.filter((r) => r.scope === 'global');
+      expect(globalRecords.find((r) => r.name === 'AlphaPart')?.fields.Kind).toBe('Symbols');
+      expect(globalRecords.find((r) => r.name === 'AlphaPart')?.fields.Folder).toBe('CompanyLibs/symbols');
+      expect(globalRecords.find((r) => r.name === 'R_0603_1608Metric')?.fields.Kind).toBe('Footprints');
+
+      useWorkspaceStore.getState().registerServices({
+        workspaceProviders: [],
+        libraryProviders: [baseProvider],
+        libraryManager: registry,
+        baseLibraryResolver: registry,
+      });
+
+      const container = mountComponent(
+        React.createElement(LibraryManagerDialog, { initialScope: 'global', onClose: vi.fn() }),
+      );
+      await act(async () => {
+        await flushPromises();
+      });
+
+      // Default mode groups automatically by type: Symbols first, Footprints second
+      const groupRows = Array.from(container.querySelectorAll('tr.lib-mgr-group-row'));
+      expect(groupRows.map((tr) => tr.getAttribute('data-lib-group'))).toEqual([
+        'type:sym',
+        'type:fp',
+      ]);
+
+      // Inside Symbols group, Alpha comes before Zeta alphabetically
+      const sourceRows = Array.from(container.querySelectorAll('tr[data-lib-source-id]'));
+      const names = sourceRows.map((tr) => tr.querySelector('.col-nickname strong')?.textContent);
+      expect(names).toEqual(['Alpha', 'Zeta', 'SMD']);
+
+      // Group toggle checkbox disables all libraries in the Symbols group at once
+      const symGroupCheckbox = groupRows[0].querySelector('input[type="checkbox"]') as HTMLInputElement;
+      expect(symGroupCheckbox.checked).toBe(true);
+      await act(async () => {
+        symGroupCheckbox.click();
+        await flushPromises(6);
+      });
+      expect(
+        registry
+          .getSources()
+          .filter((s) => s.kind === 'kicad_sym')
+          .every((s) => !s.enabled),
+      ).toBe(true);
+
+      // Switch grouping mode to "By Folder"
+      const folderModeBtn = container.querySelector(
+        'button[data-lib-group-mode="folder"]',
+      ) as HTMLButtonElement;
+      act(() => {
+        folderModeBtn.click();
+      });
+      const folderGroups = Array.from(container.querySelectorAll('tr.lib-mgr-group-row')).map((tr) =>
+        tr.getAttribute('data-lib-group'),
+      );
+      expect(folderGroups).toEqual([
+        'folder:CompanyLibs/footprints',
+        'folder:CompanyLibs/symbols',
+      ]);
+
+      // Remove entire folder group in one click
+      const removeGroupBtns = Array.from(
+        container.querySelectorAll('button[data-action="remove-lib-group"]'),
+      ) as HTMLButtonElement[];
+      await act(async () => {
+        removeGroupBtns[1].click();
+        await flushPromises(6);
+      });
+      expect(registry.getSources().filter((s) => s.kind === 'kicad_sym')).toHaveLength(0);
+      expect(registry.getSources().filter((s) => s.kind === 'kicad_pretty')).toHaveLength(1);
     });
   });
 });

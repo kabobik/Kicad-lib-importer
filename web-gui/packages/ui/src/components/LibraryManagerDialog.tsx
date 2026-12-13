@@ -10,6 +10,91 @@ import { ModalFrame } from './Dialogs';
 import { WorkbenchContext, useI18n } from '../workbench-context';
 
 export type LibraryFormatFilter = 'all' | 'sym' | 'fp' | 'sqlite' | 'http';
+type LibraryGroupMode = 'type' | 'folder' | 'none';
+type LibrarySortKey = 'name' | 'format' | 'items' | 'status';
+type LibraryTypeGroupKey = 'sym' | 'fp' | 'sqlite' | 'http' | 'table' | 'other';
+
+const TYPE_GROUP_ORDER: readonly LibraryTypeGroupKey[] = [
+  'sym',
+  'fp',
+  'sqlite',
+  'http',
+  'table',
+  'other',
+];
+
+function classifySourceTypeGroup(src: LibrarySourceConfig): LibraryTypeGroupKey {
+  if (src.format === 'sym_lib_table' || src.format === 'fp_lib_table') {
+    return 'table';
+  }
+  if (
+    src.kind === 'kicad_sym' ||
+    src.kind === 'kicad_lib' ||
+    src.format === 'kicad_sym' ||
+    src.format === 'kicad_lib' ||
+    src.format === 'kicad_sch_embedded'
+  ) {
+    return 'sym';
+  }
+  if (
+    src.kind === 'kicad_pretty' ||
+    src.format === 'kicad_pretty' ||
+    src.format === 'kicad_mod'
+  ) {
+    return 'fp';
+  }
+  if (
+    src.kind === 'sqlite_dbl' ||
+    src.format === 'sqlite_dbl' ||
+    src.format === 'sqlite_auto'
+  ) {
+    return 'sqlite';
+  }
+  if (src.kind === 'http' || src.format === 'http' || src.format === 'httplib') {
+    return 'http';
+  }
+  return 'other';
+}
+
+function typeGroupLabel(key: LibraryTypeGroupKey, t: (k: string) => string): string {
+  switch (key) {
+    case 'sym':
+      return t('libraryManager.groupSymbols');
+    case 'fp':
+      return t('libraryManager.groupFootprints');
+    case 'sqlite':
+      return t('libraryManager.groupSqlite');
+    case 'http':
+      return t('libraryManager.groupHttp');
+    case 'table':
+      return t('libraryManager.groupTables');
+    case 'other':
+    default:
+      return t('libraryManager.groupOther');
+  }
+}
+
+function classifySourceFolderGroup(src: LibrarySourceConfig, standaloneLabel: string): string {
+  const raw = (src.location ?? '').replaceAll('\\', '/').trim();
+  if (!raw) return standaloneLabel;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      return new URL(raw).host || raw;
+    } catch {
+      return raw;
+    }
+  }
+  const parts = raw.split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return standaloneLabel;
+  }
+  // If path is "root/lib.kicad_sym" or "root/sub/SMD.pretty", group by folder path without filename/.pretty leaf
+  const dirParts = parts.slice(0, -1);
+  if (dirParts.length > 1 && /\.pretty$/i.test(dirParts[dirParts.length - 1])) {
+    dirParts.pop();
+  }
+  return dirParts.join('/') || parts[0];
+}
 
 export interface LibraryManagerDialogProps {
   initialScope?: LibrarySourceScope;
@@ -227,6 +312,10 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
   const [libVersion, setLibVersion] = useState(0);
   const [scopeTab, setScopeTab] = useState<LibrarySourceScope>(initialScope);
   const [formatFilter, setFormatFilter] = useState<LibraryFormatFilter>('all');
+  const [groupMode, setGroupMode] = useState<LibraryGroupMode>('type');
+  const [sortBy, setSortBy] = useState<LibrarySortKey>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState('');
   const [busyAction, setBusyAction] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -297,7 +386,7 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
 
   const filteredSources = useMemo(() => {
     const q = searchQuery.trim().toLocaleLowerCase();
-    return scopedSources.filter((src) => {
+    const matched = scopedSources.filter((src) => {
       if (!matchesFormatFilter(src, formatFilter)) return false;
       if (!q) return true;
       const hay = [
@@ -311,7 +400,180 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
         .toLocaleLowerCase();
       return hay.includes(q);
     });
-  }, [scopedSources, formatFilter, searchQuery]);
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    matched.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'items') {
+        cmp = (a.itemCount ?? 0) - (b.itemCount ?? 0);
+      } else if (sortBy === 'format') {
+        cmp = (a.format ?? a.kind).localeCompare(b.format ?? b.kind, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      } else if (sortBy === 'status') {
+        const sa = !a.enabled ? 'disabled' : (a.status ?? 'ready');
+        const sb = !b.enabled ? 'disabled' : (b.status ?? 'ready');
+        cmp = sa.localeCompare(sb, undefined, { sensitivity: 'base' });
+      } else {
+        cmp = a.name.localeCompare(b.name, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      }
+      if (cmp !== 0) return cmp * dir;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    return matched;
+  }, [scopedSources, formatFilter, searchQuery, sortBy, sortDir]);
+
+  const groupedSources = useMemo<
+    Array<{
+      key: string;
+      label: string;
+      sources: LibrarySourceConfig[];
+      totalItems: number;
+    }>
+  >(() => {
+    if (groupMode === 'none') {
+      return [
+        {
+          key: '__all__',
+          label: '',
+          sources: filteredSources,
+          totalItems: filteredSources.reduce((acc, s) => acc + (s.itemCount ?? 0), 0),
+        },
+      ];
+    }
+
+    if (groupMode === 'type') {
+      const buckets = new Map<LibraryTypeGroupKey, LibrarySourceConfig[]>();
+      for (const src of filteredSources) {
+        const key = classifySourceTypeGroup(src);
+        let list = buckets.get(key);
+        if (!list) {
+          list = [];
+          buckets.set(key, list);
+        }
+        list.push(src);
+      }
+      const out: Array<{
+        key: string;
+        label: string;
+        sources: LibrarySourceConfig[];
+        totalItems: number;
+      }> = [];
+      for (const key of TYPE_GROUP_ORDER) {
+        const list = buckets.get(key);
+        if (!list || list.length === 0) continue;
+        out.push({
+          key: `type:${key}`,
+          label: typeGroupLabel(key, t),
+          sources: list,
+          totalItems: list.reduce((acc, s) => acc + (s.itemCount ?? 0), 0),
+        });
+      }
+      return out;
+    }
+
+    const standaloneLabel = t('libraryManager.groupStandaloneFiles');
+    const folderBuckets = new Map<string, LibrarySourceConfig[]>();
+    for (const src of filteredSources) {
+      const folderKey = classifySourceFolderGroup(src, standaloneLabel);
+      let list = folderBuckets.get(folderKey);
+      if (!list) {
+        list = [];
+        folderBuckets.set(folderKey, list);
+      }
+      list.push(src);
+    }
+    return Array.from(folderBuckets.entries())
+      .sort(([a], [b]) => {
+        if (a === standaloneLabel && b !== standaloneLabel) return 1;
+        if (b === standaloneLabel && a !== standaloneLabel) return -1;
+        return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+      })
+      .map(([folderKey, list]) => ({
+        key: `folder:${folderKey}`,
+        label: folderKey,
+        sources: list,
+        totalItems: list.reduce((acc, s) => acc + (s.itemCount ?? 0), 0),
+      }));
+  }, [filteredSources, groupMode, t]);
+
+  const toggleSort = (key: LibrarySortKey) => {
+    if (sortBy === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(key);
+      setSortDir(key === 'items' ? 'desc' : 'asc');
+    }
+  };
+
+  const toggleGroupCollapsed = (groupKey: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) next.delete(groupKey);
+      else next.add(groupKey);
+      return next;
+    });
+  };
+
+  const handleToggleGroupEnabled = async (
+    sources: LibrarySourceConfig[],
+    enabled: boolean,
+  ) => {
+    const targets = sources.filter((s) => !s.readonly && s.enabled !== enabled);
+    if (targets.length === 0) return;
+    setErrorMsg(null);
+    if (libraryManager) {
+      setBusyAction(true);
+      try {
+        for (const src of targets) {
+          await libraryManager.setSourceEnabled(src.id, enabled);
+        }
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    const targetIds = new Set(targets.map((s) => s.id));
+    updateProfile({
+      libraries: profileLibraries.map((item) =>
+        targetIds.has(item.id)
+          ? { ...item, enabled, status: enabled ? 'ready' : 'disabled' }
+          : item,
+      ),
+    });
+  };
+
+  const handleRemoveGroup = async (sources: LibrarySourceConfig[]) => {
+    const targets = sources.filter((s) => !s.readonly);
+    if (targets.length === 0) return;
+    setErrorMsg(null);
+    if (libraryManager) {
+      setBusyAction(true);
+      try {
+        for (const src of targets) {
+          await libraryManager.removeSource(src.id);
+        }
+        syncGlobalSourcesToProfile();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    const targetIds = new Set(targets.map((s) => s.id));
+    updateProfile({
+      libraries: profileLibraries.filter((item) => !targetIds.has(item.id)),
+    });
+  };
 
   const summary: LibraryImportSummary | null = useMemo(() => {
     void libVersion;
@@ -787,6 +1049,28 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
             ))}
           </div>
 
+          <div className="lib-mgr-group-switch" role="group" aria-label={t('libraryManager.groupByLabel')}>
+            <span className="lib-mgr-group-switch-label">{t('libraryManager.groupByLabel')}:</span>
+            {(
+              [
+                ['type', t('libraryManager.groupByType')],
+                ['folder', t('libraryManager.groupByFolder')],
+                ['none', t('libraryManager.groupByNone')],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`lib-mgr-filter-pill${groupMode === mode ? ' active' : ''}`}
+                data-lib-group-mode={mode}
+                aria-pressed={groupMode === mode}
+                onClick={() => setGroupMode(mode)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           <input
             type="search"
             className="lib-mgr-search"
@@ -1146,16 +1430,126 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
               <thead>
                 <tr>
                   <th className="col-on">{t('libraryManager.colOn')}</th>
-                  <th className="col-nickname">{t('libraryManager.colNickname')}</th>
-                  <th className="col-format">{t('libraryManager.colFormat')}</th>
+                  <th className="col-nickname">
+                    <button
+                      type="button"
+                      className={`lib-mgr-sort-btn${sortBy === 'name' ? ' active' : ''}`}
+                      data-lib-sort="name"
+                      onClick={() => toggleSort('name')}
+                    >
+                      <span>{t('libraryManager.colNickname')}</span>
+                      {sortBy === 'name' && <span aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                    </button>
+                  </th>
+                  <th className="col-format">
+                    <button
+                      type="button"
+                      className={`lib-mgr-sort-btn${sortBy === 'format' ? ' active' : ''}`}
+                      data-lib-sort="format"
+                      onClick={() => toggleSort('format')}
+                    >
+                      <span>{t('libraryManager.colFormat')}</span>
+                      {sortBy === 'format' && <span aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                    </button>
+                  </th>
                   <th className="col-source">{t('libraryManager.colSource')}</th>
-                  <th className="col-items">{t('libraryManager.colItems')}</th>
-                  <th className="col-status">{t('libraryManager.colStatus')}</th>
+                  <th className="col-items">
+                    <button
+                      type="button"
+                      className={`lib-mgr-sort-btn right${sortBy === 'items' ? ' active' : ''}`}
+                      data-lib-sort="items"
+                      onClick={() => toggleSort('items')}
+                    >
+                      <span>{t('libraryManager.colItems')}</span>
+                      {sortBy === 'items' && <span aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                    </button>
+                  </th>
+                  <th className="col-status">
+                    <button
+                      type="button"
+                      className={`lib-mgr-sort-btn${sortBy === 'status' ? ' active' : ''}`}
+                      data-lib-sort="status"
+                      onClick={() => toggleSort('status')}
+                    >
+                      <span>{t('libraryManager.colStatus')}</span>
+                      {sortBy === 'status' && <span aria-hidden="true">{sortDir === 'asc' ? '↑' : '↓'}</span>}
+                    </button>
+                  </th>
                   <th className="col-actions">{t('libraryManager.colActions')}</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredSources.map((src) => {
+                {groupedSources.map((group) => {
+                  const isCollapsed = groupMode !== 'none' && collapsedGroups.has(group.key);
+                  const manageableInGroup = group.sources.filter(
+                    (s) => scopeTab === 'global' && !s.readonly,
+                  );
+                  const enabledCount = manageableInGroup.filter((s) => s.enabled).length;
+                  const allEnabled =
+                    manageableInGroup.length > 0 && enabledCount === manageableInGroup.length;
+                  const someEnabled = enabledCount > 0 && enabledCount < manageableInGroup.length;
+
+                  return (
+                    <React.Fragment key={group.key}>
+                      {groupMode !== 'none' && (
+                        <tr className="lib-mgr-group-row" data-lib-group={group.key}>
+                          <td className="col-on">
+                            {manageableInGroup.length > 0 && (
+                              <input
+                                type="checkbox"
+                                ref={(el) => {
+                                  if (el) el.indeterminate = someEnabled;
+                                }}
+                                aria-label={t('libraryManager.groupToggleAll', {
+                                  group: group.label,
+                                })}
+                                checked={allEnabled}
+                                disabled={busyAction}
+                                onChange={(e) =>
+                                  void handleToggleGroupEnabled(
+                                    manageableInGroup,
+                                    e.target.checked,
+                                  )
+                                }
+                              />
+                            )}
+                          </td>
+                          <td colSpan={5}>
+                            <button
+                              type="button"
+                              className="lib-mgr-group-toggle"
+                              aria-expanded={!isCollapsed}
+                              onClick={() => toggleGroupCollapsed(group.key)}
+                            >
+                              <span className="lib-mgr-group-caret" aria-hidden="true">
+                                {isCollapsed ? '▸' : '▾'}
+                              </span>
+                              <strong className="lib-mgr-group-label">{group.label}</strong>
+                              <span className="lib-mgr-group-meta">
+                                {t('libraryManager.groupSummary', {
+                                  count: group.sources.length,
+                                  items: group.totalItems,
+                                })}
+                              </span>
+                            </button>
+                          </td>
+                          <td className="col-actions">
+                            {manageableInGroup.length > 0 && (
+                              <button
+                                type="button"
+                                className="pref-btn danger lib-mgr-group-remove"
+                                data-action="remove-lib-group"
+                                disabled={busyAction}
+                                onClick={() => void handleRemoveGroup(manageableInGroup)}
+                              >
+                                {t('libraryManager.groupRemoveAll')}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                      {!isCollapsed &&
+                        group.sources.map((src) => {
                   const fmt = formatBadgeLabel(src, t);
                   const status = statusBadgeInfo(src, t);
                   const isRenaming = renamingId === src.id;
@@ -1300,6 +1694,9 @@ export const LibraryManagerDialog: React.FC<LibraryManagerDialogProps> = ({
                         )}
                       </td>
                     </tr>
+                  );
+                        })}
+                    </React.Fragment>
                   );
                 })}
               </tbody>

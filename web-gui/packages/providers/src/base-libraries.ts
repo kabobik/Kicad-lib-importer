@@ -1718,21 +1718,57 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
       );
     }
 
-    const result = await this.indexAndStoreGlobalBatch({
-      files: filesMap,
-      rootLabel: handle.name,
-      dirHandle: handle,
-    });
+    const looseFiles = new Map<string, Uint8Array>();
+    const zipEntries: Array<{ relPath: string; bytes: Uint8Array }> = [];
+    for (const [relPath, bytes] of filesMap) {
+      if (isZipFilename(relPath)) {
+        zipEntries.push({ relPath, bytes });
+      } else {
+        looseFiles.set(relPath, bytes);
+      }
+    }
 
-    if (result.addedSources.length === 0) {
+    const addedSources: LibrarySourceConfig[] = [];
+    const warnings: string[] = [];
+    const skippedFiles: string[] = [];
+
+    if (looseFiles.size > 0) {
+      const result = await this.indexAndStoreGlobalBatch({
+        files: looseFiles,
+        rootLabel: handle.name,
+        dirHandle: handle,
+      });
+      addedSources.push(...result.addedSources);
+      warnings.push(...result.warnings);
+      skippedFiles.push(...result.skippedFiles);
+    }
+
+    for (const zip of zipEntries) {
+      const extracted = extractLibraryZip(zip.bytes);
+      skippedFiles.push(...extracted.skippedFiles);
+      if (extracted.filesMap.size === 0) {
+        warnings.push(`Archive "${zip.relPath}" contained no supported library files.`);
+        continue;
+      }
+      const zipRoot = `${handle.name}/${stripExt(zip.relPath, /\.zip$/i)}`;
+      const batch = await this.indexAndStoreGlobalBatch({
+        files: extracted.filesMap,
+        rootLabel: zipRoot,
+      });
+      addedSources.push(...batch.addedSources);
+      warnings.push(...batch.warnings);
+      skippedFiles.push(...batch.skippedFiles);
+    }
+
+    if (addedSources.length === 0) {
       throw new Error(
         `No supported library files found in folder "${handle.name}". Supported formats: ${SUPPORTED_FORMATS_LIST}.`,
       );
     }
 
-    this.recordImportSummary(result.addedSources, result.warnings, result.skippedFiles);
+    this.recordImportSummary(addedSources, warnings, skippedFiles);
     this.notify();
-    return result.addedSources.map(cloneSourceConfig);
+    return addedSources.map(cloneSourceConfig);
   }
 
   async addFilesFromPicker(): Promise<LibrarySourceConfig[]> {
@@ -2805,7 +2841,11 @@ export class BaseLibraryRegistry implements BaseLibraryResolver, LibraryManagerS
         const relPath = prefix ? `${prefix}/${entryName}` : entryName;
         if (entry.kind === 'directory') {
           await walk(entry, relPath);
-        } else if (isSupportedLibraryFilename(entryName) || isLibraryTableFilename(entryName)) {
+        } else if (
+          isSupportedLibraryFilename(entryName) ||
+          isLibraryTableFilename(entryName) ||
+          isZipFilename(entryName)
+        ) {
           const file = await entry.getFile();
           const bytes = await readFileBytes(file);
           files.set(relPath, bytes);
@@ -3708,12 +3748,45 @@ const STANDARD_BASE_FIELDS: LibraryFieldDef[] = [
   { id: 'Value', label: 'Value', groupable: false, defaultVisible: true },
   { id: 'Footprint', label: 'Footprint', groupable: false, defaultVisible: false },
   { id: 'Datasheet', label: 'Datasheet', groupable: false, defaultVisible: false },
+  { id: 'Kind', label: 'Type', groupable: true, defaultVisible: false },
   { id: 'Library', label: 'Library', groupable: true, defaultVisible: true },
+  { id: 'Folder', label: 'Folder', groupable: true, defaultVisible: false },
   { id: 'Scope', label: 'Scope', groupable: true, defaultVisible: true },
   { id: 'Mount', label: 'Mount', groupable: true, defaultVisible: false },
   { id: 'Pads', label: 'Pads', groupable: true, defaultVisible: false },
   { id: 'Tags', label: 'Tags', groupable: false, defaultVisible: false },
 ];
+
+function classifyEntryKindLabel(
+  entry: IndexedLibraryEntry,
+  source?: LibrarySourceConfig,
+): string {
+  if (entry.itemKind === 'symbol') return 'Symbols';
+  if (entry.itemKind === 'footprint') return 'Footprints';
+  if (source?.kind === 'sqlite_dbl') return 'SQLite DB';
+  if (source?.kind === 'http') return 'HTTP';
+  return 'Components';
+}
+
+function extractEntryFolderGroup(
+  entry: IndexedLibraryEntry,
+  source?: LibrarySourceConfig,
+): string {
+  const raw = (source?.location ?? entry.path ?? '').replaceAll('\\', '/').trim();
+  if (!raw || /^https?:\/\//i.test(raw)) {
+    return source?.name || entry.libraryName || 'Root';
+  }
+  const parts = raw.split('/').filter(Boolean);
+  if (parts.length <= 1) {
+    return 'Root';
+  }
+  // Drop filename (and .pretty directory segment) to show meaningful parent folder
+  const dirParts = parts.slice(0, -1);
+  if (dirParts.length > 1 && /\.pretty$/i.test(dirParts[dirParts.length - 1])) {
+    dirParts.pop();
+  }
+  return dirParts.join('/') || parts[0];
+}
 
 function matchesLibraryQuery(
   record: LibraryRecord,
@@ -3782,9 +3855,21 @@ export class BaseLibraryProvider implements LibraryProvider {
     throwIfAborted(signal);
     const records: LibraryRecord[] = [];
     const entries = this.registry.getIndexedEntries();
+    const sourcesById = new Map<string, LibrarySourceConfig>();
+    for (const src of this.registry.getSources()) {
+      sourcesById.set(src.id, src);
+    }
 
     for (const entry of entries) {
       const cachedSexpr = this.registry.getSexprForEntrySync(entry);
+      const source = sourcesById.get(entry.sourceId);
+      const fields = cloneFields(entry.fields);
+      if (!fields.Kind) {
+        setSafeField(fields, 'Kind', classifyEntryKindLabel(entry, source));
+      }
+      if (!fields.Folder) {
+        setSafeField(fields, 'Folder', extractEntryFolderGroup(entry, source));
+      }
       const rec: LibraryRecord = {
         id: entry.id,
         providerId: this.id,
@@ -3792,7 +3877,7 @@ export class BaseLibraryProvider implements LibraryProvider {
         refPrefix: entry.refPrefix,
         ...(entry.symbolLibId ? { symbolLibId: entry.symbolLibId } : {}),
         ...(entry.footprintLibId ? { footprintLibId: entry.footprintLibId } : {}),
-        fields: cloneFields(entry.fields),
+        fields,
         scope: entry.scope,
         sourceId: entry.sourceId,
         sourceName: entry.sourceName,
@@ -3807,9 +3892,15 @@ export class BaseLibraryProvider implements LibraryProvider {
     for (const std of stdRecords) {
       if (std.fields.Scope === 'Project') continue;
       const fields = cloneFields(std.fields);
+      if (!fields.Kind) {
+        setSafeField(fields, 'Kind', 'Standard');
+      }
       if (!fields.Library) {
         const lib = (std.symbolLibId ?? std.id).split(':')[0] || 'Standard';
         setSafeField(fields, 'Library', lib);
+      }
+      if (!fields.Folder) {
+        setSafeField(fields, 'Folder', 'Standard');
       }
       if (!fields.Scope) {
         setSafeField(fields, 'Scope', 'Standard');
@@ -3827,6 +3918,20 @@ export class BaseLibraryProvider implements LibraryProvider {
         itemKind: 'part',
       });
     }
+
+    records.sort((a, b) => {
+      const kCmp = (a.fields.Kind ?? '').localeCompare(b.fields.Kind ?? '', undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
+      if (kCmp !== 0) return kCmp;
+      const lCmp = (a.fields.Library ?? '').localeCompare(b.fields.Library ?? '', undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      });
+      if (lCmp !== 0) return lCmp;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
 
     return records;
   }

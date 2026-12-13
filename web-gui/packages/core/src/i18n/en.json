@@ -481,7 +481,21 @@
     "externalPathHint": "External local path cannot be accessed directly by the browser — add the folder or ZIP locally.",
     "unsupportedFilesError": "No supported KiCad library files found (.kicad_sym, .lib, .kicad_mod, .zip, .kicad_dbl, .sqlite, .db, .kicad_httplib, sym-lib-table, fp-lib-table).",
     "emptyFolderError": "Selected folder contains no supported KiCad library files.",
-    "tokenStoredBadge": "Token saved"
+    "tokenStoredBadge": "Token saved",
+    "groupByLabel": "Group",
+    "groupByType": "By Type",
+    "groupByFolder": "By Folder",
+    "groupByNone": "Flat",
+    "groupSymbols": "Symbols",
+    "groupFootprints": "Footprints",
+    "groupSqlite": "SQLite Databases",
+    "groupHttp": "HTTP Libraries",
+    "groupTables": "Library Tables",
+    "groupOther": "Other",
+    "groupStandaloneFiles": "Standalone Files",
+    "groupSummary": "{count} lib(s) · {items} item(s)",
+    "groupToggleAll": "Toggle group {group}",
+    "groupRemoveAll": "Remove group"
   },
   "errors": {
     "vfsInvalidPath": "Invalid project file path: {path}",

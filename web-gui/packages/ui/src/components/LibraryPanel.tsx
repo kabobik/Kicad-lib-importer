@@ -428,12 +428,27 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
     };
   }, []);
 
+  const effectiveGroupBy = useMemo(() => {
+    if (groupBy.length === 0) return [];
+    if (filteredRecords.length === 0) return groupBy;
+    const valid = groupBy.filter((g) =>
+      filteredRecords.some((rec) => Boolean(rec.fields[g]?.trim())),
+    );
+    if (valid.length > 0) return valid;
+    const fallback = providerFields
+      .filter((d) => d.groupable)
+      .slice(0, 2)
+      .map((d) => d.id)
+      .filter((g) => filteredRecords.some((rec) => Boolean(rec.fields[g]?.trim())));
+    return fallback.length > 0 ? fallback : groupBy;
+  }, [groupBy, filteredRecords, providerFields]);
+
   const displayedColumns = useMemo(() => {
     const activeCols = columnOrder.filter(
-      (col) => visibleFields.has(col) && !groupBy.includes(col),
+      (col) => visibleFields.has(col) && !effectiveGroupBy.includes(col),
     );
     return activeCols.length > 0 ? activeCols : [''];
-  }, [columnOrder, visibleFields, groupBy]);
+  }, [columnOrder, visibleFields, effectiveGroupBy]);
 
   const fieldLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -445,17 +460,21 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
 
   const flatRows = useMemo<VirtualRow[]>(() => {
     const out: VirtualRow[] = [];
+    const noValLabel = t('library.noValue');
     const build = (items: LibraryRecord[], depth: number, keyPrefix: string[]) => {
-      const groupField = groupBy[depth];
+      const groupField = effectiveGroupBy[depth];
       if (!groupField) {
-        for (const rec of items) {
+        const sortedItems = [...items].sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }),
+        );
+        for (const rec of sortedItems) {
           out.push({ kind: 'record', record: rec });
         }
         return;
       }
       const buckets = new Map<string, LibraryRecord[]>();
       for (const rec of items) {
-        const val = rec.fields[groupField]?.trim() || t('library.noValue');
+        const val = rec.fields[groupField]?.trim() || noValLabel;
         let list = buckets.get(val);
         if (!list) {
           list = [];
@@ -463,7 +482,12 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
         }
         list.push(rec);
       }
-      for (const [val, children] of buckets) {
+      const sortedBuckets = Array.from(buckets.entries()).sort(([a], [b]) => {
+        if (a === noValLabel && b !== noValLabel) return 1;
+        if (b === noValLabel && a !== noValLabel) return -1;
+        return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+      });
+      for (const [val, children] of sortedBuckets) {
         const nextPrefix = [...keyPrefix, groupField, val];
         const pathKey = JSON.stringify(nextPrefix);
         const open = !foldedGroups.has(pathKey);
@@ -482,7 +506,7 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
     };
     build(filteredRecords, 0, []);
     return out;
-  }, [filteredRecords, groupBy, foldedGroups, t]);
+  }, [filteredRecords, effectiveGroupBy, foldedGroups, t]);
 
   const totalRows = flatRows.length;
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
@@ -643,10 +667,10 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
           </button>
         </div>
 
-        {groupBy.length > 0 && (
+        {effectiveGroupBy.length > 0 && (
           <div className="lib-group-chips" aria-label={t('library.groupBy')}>
             <Icon name="layers" />
-            {groupBy.map((g, idx) => (
+            {effectiveGroupBy.map((g, idx) => (
               <React.Fragment key={g}>
                 {idx > 0 && <span>›</span>}
                 <span className="lib-chip">{fieldLabelMap.get(g) ?? g}</span>

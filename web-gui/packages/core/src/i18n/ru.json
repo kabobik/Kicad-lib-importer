@@ -481,7 +481,21 @@
     "externalPathHint": "Браузер не может напрямую открыть внешний локальный путь — добавьте папку или ZIP-архив вручную.",
     "unsupportedFilesError": "Не найдены поддерживаемые файлы библиотек KiCad (.kicad_sym, .lib, .kicad_mod, .zip, .kicad_dbl, .sqlite, .db, .kicad_httplib, sym-lib-table, fp-lib-table).",
     "emptyFolderError": "В выбранной папке нет поддерживаемых файлов библиотек KiCad.",
-    "tokenStoredBadge": "Токен сохранён"
+    "tokenStoredBadge": "Токен сохранён",
+    "groupByLabel": "Группы",
+    "groupByType": "По типу",
+    "groupByFolder": "По папке",
+    "groupByNone": "Список",
+    "groupSymbols": "Символы",
+    "groupFootprints": "Футпринты",
+    "groupSqlite": "SQLite БД",
+    "groupHttp": "HTTP-библиотеки",
+    "groupTables": "Таблицы библиотек",
+    "groupOther": "Прочие",
+    "groupStandaloneFiles": "Отдельные файлы",
+    "groupSummary": "Библиотек: {count} · Элементов: {items}",
+    "groupToggleAll": "Вкл/выкл группу {group}",
+    "groupRemoveAll": "Удалить группу"
   },
   "errors": {
     "vfsInvalidPath": "Недопустимый путь файла в проекте: {path}",
