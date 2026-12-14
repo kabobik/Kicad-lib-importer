@@ -125,6 +125,13 @@ export interface WasmBridgeModule {
   undo(): boolean;
   redo(): boolean;
   saveModifiedPathsJson(): Promise<string>; // JSON -> string[]
+
+  // Optional 3D PCB Layout extensions (bridge v1+)
+  getPcb3dSceneJson?(): string;
+  moveItemsJson?(movesJson: string): boolean;
+  transformFootprintsJson?(opsJson: string): boolean;
+  alignFootprintsJson?(paramsJson: string): boolean;
+  setModelTransformJson?(updateJson: string): boolean;
 }
 
 export type WasmBridgeParsedShapes = {

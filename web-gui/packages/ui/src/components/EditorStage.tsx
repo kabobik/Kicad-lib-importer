@@ -1,9 +1,38 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { Component, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useTaskStore, useWorkspaceStore } from '@kicad-web-gui/core';
+import { Pcb3dViewport, type ModelBytesResolver } from '../pcb3d';
 import { BreadcrumbBar } from './BreadcrumbBar';
 import { FileTypeIcon, Icon } from './Icons';
 import { ToolDock } from './ToolDock';
 import { enrichLibraryPayload, useI18n, useWorkbench } from '../workbench-context';
+
+interface Pcb3dErrorBoundaryProps {
+  fallbackMessage: string;
+  children: React.ReactNode;
+}
+
+interface Pcb3dErrorBoundaryState {
+  hasError: boolean;
+}
+
+class Pcb3dErrorBoundary extends Component<Pcb3dErrorBoundaryProps, Pcb3dErrorBoundaryState> {
+  state: Pcb3dErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): Pcb3dErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div className="pcb3d-fallback" role="status">
+          {this.props.fallbackMessage}
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const PART_MIME = 'application/x-kicad-workbench-part';
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -22,14 +51,25 @@ export const EditorStage: React.FC<EditorStageProps> = ({ previewFile, onClearPr
     pendingPlacePart,
     setPendingPlacePart,
     setDialog,
+    viewportMode = '2d',
+    pcb3dToolMode = 'select-move',
+    snapToGrid = true,
+    snapToPads = true,
+    pcb3dViewportRef,
+    setPcb3dZoom,
+    setPcb3dHoverCoords,
   } = useWorkbench();
 
   const projects = useWorkspaceStore((s) => s.projects);
   const services = useWorkspaceStore((s) => s.services);
 
   const stageHostRef = useRef<HTMLDivElement | null>(null);
+  const lastHandledFocusSeqRef = useRef<number>(0);
 
-  // Mount EngineAdapter viewport and track ResizeObserver
+  const isPcb3d = activeTab?.kind === 'pcb' && viewportMode === '3d';
+  const activeProject = activeTab ? projects.get(activeTab.projectId) ?? null : null;
+
+  // Mount EngineAdapter 2D viewport and track ResizeObserver (kept alive across 2D <-> 3D switches)
   useEffect(() => {
     const container = stageHostRef.current;
     if (!container || !activeEngine || previewFile) {
@@ -60,6 +100,58 @@ export const EditorStage: React.FC<EditorStageProps> = ({ previewFile, onClearPr
       unmount();
     };
   }, [activeEngine, activeTab?.id, previewFile]);
+
+  // Re-measure 2D viewport when switching back from 3D to 2D
+  useEffect(() => {
+    if (isPcb3d || !activeEngine || previewFile) return;
+    const container = stageHostRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      activeEngine.resize(rect.width, rect.height);
+    }
+  }, [isPcb3d, activeEngine, previewFile]);
+
+  // Route viewportFocus events (e.g., cross-probe or DRC marker focus) to 3D viewport
+  useEffect(() => {
+    const focus = engineState.lastViewportFocus;
+    if (!isPcb3d || !focus || focus.seq === lastHandledFocusSeqRef.current) {
+      return;
+    }
+    if (pcb3dViewportRef?.current) {
+      lastHandledFocusSeqRef.current = focus.seq;
+      pcb3dViewportRef.current.focusPoints([{ xMm: focus.xMm, yMm: focus.yMm }]);
+    }
+  }, [isPcb3d, engineState.lastViewportFocus, pcb3dViewportRef]);
+
+  const resolveModelBytes = useCallback<ModelBytesResolver>(
+    (modelPath) => {
+      if (!activeProject || !modelPath) return null;
+      const vfs = activeProject.vfs;
+      const direct = vfs.getFile(modelPath);
+      if (direct) return direct;
+      const stripped = modelPath
+        .replace(/^\$\{[^}]+\}\/?/, '')
+        .replace(/^kicad-embed:\/\//, '');
+      const normalized = stripped.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!normalized) return null;
+      const exact = vfs.getFile(normalized);
+      if (exact) return exact;
+      const base = normalized.split('/').pop() ?? normalized;
+      for (const path of vfs.listFiles()) {
+        if (
+          path === normalized ||
+          path.endsWith(`/${normalized}`) ||
+          (base && path.endsWith(`/${base}`)) ||
+          path === base
+        ) {
+          return vfs.getFile(path) ?? null;
+        }
+      }
+      return null;
+    },
+    [activeProject],
+  );
 
   const previewText = useMemo(() => {
     if (!previewFile) return null;
@@ -227,20 +319,50 @@ export const EditorStage: React.FC<EditorStageProps> = ({ previewFile, onClearPr
       {activeEngine ? (
         <div
           id="stage"
+          data-viewport-mode={isPcb3d ? '3d' : '2d'}
           onDragOver={handleDragOver}
           onDrop={(e) => void handleDrop(e)}
         >
           <div
             ref={stageHostRef}
             className="viewport-host"
-            tabIndex={0}
+            hidden={isPcb3d}
+            tabIndex={isPcb3d ? -1 : 0}
             aria-label={`${t(`editors.${activeTab.kind}`)} · ${activeTab.name}`}
             onPointerDownCapture={handlePointerDownCapture}
           />
+          {isPcb3d && (
+            <div className="pcb3d-host" data-testid="pcb3d-host">
+              {engineState.pcb3dScene ? (
+                <Pcb3dErrorBoundary fallbackMessage={t('stage.webglUnavailable')}>
+                  <Pcb3dViewport
+                    ref={pcb3dViewportRef}
+                    scene={engineState.pcb3dScene}
+                    appearance={engineState.appearance}
+                    toolMode={pcb3dToolMode}
+                    snapToGrid={snapToGrid}
+                    snapToPads={snapToPads}
+                    resolveModelBytes={resolveModelBytes}
+                    onSelect={(ids) => activeEngine.select(ids)}
+                    onMoveFootprints={(moves) => activeEngine.moveItems?.(moves)}
+                    onTransformFootprints={(ops) => activeEngine.transformFootprints?.(ops)}
+                    onSetModelTransform={(update) => activeEngine.setModelTransform?.(update)}
+                    onZoomChange={setPcb3dZoom}
+                    onHoverCoords={setPcb3dHoverCoords}
+                  />
+                </Pcb3dErrorBoundary>
+              ) : (
+                <div className="pcb3d-fallback" role="status">
+                  {t('stage.webglUnavailable')}
+                </div>
+              )}
+            </div>
+          )}
           <ToolDock />
           <div className="viewport-footer">
             <span id="view-caption">
               {t(`editors.${activeTab.kind}`)} · {activeTab.name}
+              {isPcb3d ? ` · ${t('stage.mode3d')}` : ''}
             </span>
           </div>
         </div>

@@ -261,7 +261,17 @@ export class MockViewportRenderer {
       for (const [x, y] of model.boardOutlineMm) expand(x, y, 2);
     }
     for (const it of model.items) {
-      expand(it.xMm, it.yMm, Math.max(it.widthMm, it.heightMm) / 2 + 2);
+      if (it.boundsLocalMm) {
+        const span = Math.max(
+          Math.abs(it.boundsLocalMm.minX),
+          Math.abs(it.boundsLocalMm.maxX),
+          Math.abs(it.boundsLocalMm.minY),
+          Math.abs(it.boundsLocalMm.maxY),
+        );
+        expand(it.xMm, it.yMm, span + 2);
+      } else {
+        expand(it.xMm, it.yMm, Math.max(it.widthMm, it.heightMm) / 2 + 2);
+      }
     }
     for (const ln of model.lines) {
       for (const [x, y] of ln.pointsMm) expand(x, y, 2);
@@ -327,12 +337,21 @@ export class MockViewportRenderer {
   private hitTest(items: SceneItem[], xMm: number, yMm: number): SceneItem | undefined {
     for (let i = items.length - 1; i >= 0; i--) {
       const p = items[i];
-      const rad = (-p.angle * Math.PI) / 180;
+      const rad = (p.angle * Math.PI) / 180;
       const dx = xMm - p.xMm;
       const dy = yMm - p.yMm;
       const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
       const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
-      if (Math.abs(lx) <= p.widthMm / 2 + 0.6 && Math.abs(ly) <= p.heightMm / 2 + 0.6) {
+      if (p.boundsLocalMm) {
+        if (
+          lx >= p.boundsLocalMm.minX - 0.6 &&
+          lx <= p.boundsLocalMm.maxX + 0.6 &&
+          ly >= p.boundsLocalMm.minY - 0.6 &&
+          ly <= p.boundsLocalMm.maxY + 0.6
+        ) {
+          return p;
+        }
+      } else if (Math.abs(lx) <= p.widthMm / 2 + 0.6 && Math.abs(ly) <= p.heightMm / 2 + 0.6) {
         return p;
       }
     }
@@ -676,7 +695,7 @@ export class MockViewportRenderer {
       c.globalAlpha =
         item.shape === 'pad' ? layerAlpha * padOpacity : layerAlpha;
       c.translate(item.xMm, item.yMm);
-      c.rotate((item.angle * Math.PI) / 180);
+      c.rotate((-item.angle * Math.PI) / 180);
 
       this.drawItem(c, item, kind, scale, appearance);
 
@@ -831,26 +850,78 @@ export class MockViewportRenderer {
     }
 
     if (kind === 'pcb') {
-      // Draw footprint body
-      const padColor = '#cbb17a';
-      if (this.isObjectVisible(appearance, 'pads')) {
-        c.fillStyle = padColor;
-        c.fillRect(-w / 2, -h / 2, w * 0.25, h);
-        c.fillRect(w / 2 - w * 0.25, -h / 2, w * 0.25, h);
-      }
-      c.fillStyle = item.shape === 'cap' ? '#aa9268' : item.shape === 'led' ? '#9da977' : '#26312e';
-      c.strokeStyle = showSilk ? '#c9d9bf' : '#6d7865';
+      const b = item.boundsLocalMm;
+      const minX = b ? b.minX : -w / 2;
+      const minY = b ? b.minY : -h / 2;
+      const maxX = b ? b.maxX : w / 2;
+      const maxY = b ? b.maxY : h / 2;
+      const bw = maxX - minX;
+      const bh = maxY - minY;
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const isBack = item.layer === 'B.Cu';
+
+      // Draw courtyard / silkscreen bounds
+      c.fillStyle = isBack ? 'rgba(42, 62, 82, 0.45)' : 'rgba(38, 49, 46, 0.55)';
+      c.strokeStyle = showSilk ? (isBack ? '#89b4d4' : '#c9d9bf') : '#6d7865';
       c.lineWidth = Math.max(0.08, 0.8 / scale);
-      c.fillRect(-w * 0.35, -h * 0.42, w * 0.7, h * 0.84);
-      if (showSilk) {
-        c.strokeRect(-w * 0.35, -h * 0.42, w * 0.7, h * 0.84);
+
+      if (item.pads && item.pads.length > 0) {
+        c.fillRect(minX, minY, bw, bh);
+        if (showSilk) {
+          c.save();
+          c.setLineDash([0.35, 0.35]);
+          c.strokeStyle = isBack ? '#87a8c9' : '#b3a0c4';
+          c.strokeRect(minX, minY, bw, bh);
+          c.restore();
+        }
+        if (this.isObjectVisible(appearance, 'pads')) {
+          for (const pad of item.pads) {
+            const isTht = pad.padType === 'thru_hole' || pad.padType === 'np_thru_hole';
+            const padBack = !isTht && pad.layers.includes('B.Cu') && !pad.layers.includes('F.Cu');
+            c.save();
+            c.translate(pad.xMm, pad.yMm);
+            c.rotate(((item.angle - pad.angle) * Math.PI) / 180);
+            c.fillStyle = isTht ? '#d6bc7e' : padBack ? '#729fc8' : '#cbb17a';
+            c.strokeStyle = padBack ? '#4e78a0' : '#9c834c';
+            c.lineWidth = Math.max(0.04, 0.4 / scale);
+            if (pad.shape === 'circle') {
+              c.beginPath();
+              c.arc(0, 0, Math.min(pad.widthMm, pad.heightMm) / 2, 0, Math.PI * 2);
+              c.fill();
+              c.stroke();
+            } else {
+              c.fillRect(-pad.widthMm / 2, -pad.heightMm / 2, pad.widthMm, pad.heightMm);
+              c.strokeRect(-pad.widthMm / 2, -pad.heightMm / 2, pad.widthMm, pad.heightMm);
+            }
+            if (pad.drillMm > 0) {
+              c.fillStyle = '#10171a';
+              c.beginPath();
+              c.arc(0, 0, pad.drillMm / 2, 0, Math.PI * 2);
+              c.fill();
+            }
+            c.restore();
+          }
+        }
+      } else {
+        if (this.isObjectVisible(appearance, 'pads')) {
+          c.fillStyle = isBack ? '#729fc8' : '#cbb17a';
+          c.fillRect(-w / 2, -h / 2, w * 0.25, h);
+          c.fillRect(w / 2 - w * 0.25, -h / 2, w * 0.25, h);
+        }
+        c.fillStyle = item.shape === 'cap' ? '#aa9268' : item.shape === 'led' ? '#9da977' : '#26312e';
+        c.fillRect(-w * 0.35, -h * 0.42, w * 0.7, h * 0.84);
+        if (showSilk) {
+          c.strokeRect(-w * 0.35, -h * 0.42, w * 0.7, h * 0.84);
+        }
       }
+
       if (showSilk && showRefs) {
         c.font = `${Math.max(0.65, 7 / scale)}px monospace`;
-        c.fillStyle = '#d0dabe';
+        c.fillStyle = isBack ? '#9cc2e3' : '#d0dabe';
         c.textAlign = 'center';
         c.textBaseline = 'bottom';
-        c.fillText(item.ref, 0, -h / 2 - 0.25);
+        c.fillText(item.ref, cx, minY - 0.25);
       }
       return;
     }
@@ -925,10 +996,11 @@ export class MockViewportRenderer {
     color: string,
   ): void {
     const pad = Math.max(0.5, 4 / scale);
-    const x = -item.widthMm / 2 - pad;
-    const y = -item.heightMm / 2 - pad;
-    const w = item.widthMm + pad * 2;
-    const h = item.heightMm + pad * 2;
+    const b = item.boundsLocalMm;
+    const x = (b ? b.minX : -item.widthMm / 2) - pad;
+    const y = (b ? b.minY : -item.heightMm / 2) - pad;
+    const w = (b ? b.maxX - b.minX : item.widthMm) + pad * 2;
+    const h = (b ? b.maxY - b.minY : item.heightMm) + pad * 2;
     c.save();
     c.setLineDash([Math.max(0.3, 3 / scale), Math.max(0.3, 3 / scale)]);
     c.strokeStyle = color;

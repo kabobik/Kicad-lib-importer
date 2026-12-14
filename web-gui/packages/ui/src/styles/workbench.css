@@ -3605,6 +3605,109 @@ body.is-dragging-layout iframe.kicad-wasm-frame {
   pointer-events: none !important;
 }
 
+/* 3D PCB Layout Viewport, Mode Switcher & Controls */
+.viewport-mode-switch,
+.pcb3d-camera-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--rail);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.viewport-mode-btn,
+.pcb3d-camera-presets .preset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.viewport-mode-btn .svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.viewport-mode-btn.active,
+.pcb3d-camera-presets .preset-btn.active {
+  color: var(--accent);
+  background: #304740;
+}
+
+.pcb3d-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+  z-index: 2;
+}
+
+.pcb3d-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.pcb3d-align-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.pcb3d-align-menu {
+  position: absolute;
+  left: calc(100% + 6px);
+  top: 0;
+  min-width: 190px;
+  z-index: 20;
+}
+
+.prop-subhead {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 8px 0 4px;
+}
+
+.prop-triple {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.prop-triple label {
+  display: grid;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.prop-triple .field {
+  padding-right: 4px;
+}
+
+.prop-triple .prop-input {
+  height: 26px;
+  padding: 2px 5px;
+  font-size: 12px;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1190px) {
   .menu-bar {
@@ -3717,5 +3820,9 @@ body.is-dragging-layout iframe.kicad-wasm-frame {
   .tool-dock .divider {
     width: 1px;
     height: auto;
+  }
+  .pcb3d-align-menu {
+    left: 0;
+    top: calc(100% + 6px);
   }
 }

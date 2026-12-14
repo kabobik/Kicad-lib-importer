@@ -121,6 +121,13 @@ public:
     bool Redo();
     std::string SaveModifiedPathsJson();
 
+    // Interactive 3D PCB layout (BOARD_COMMIT)
+    std::string GetPcb3dSceneJson() const;
+    bool MoveItemsJson( const std::string& aMovesJson );
+    bool TransformFootprintsJson( const std::string& aOpsJson );
+    bool AlignFootprintsJson( const std::string& aParamsJson );
+    bool SetModelTransformJson( const std::string& aUpdateJson );
+
     // Push event helper invoked by KiCad listeners
     void EmitEvent( const std::string& aEventName, const std::string& aPayloadJson ) const;
 

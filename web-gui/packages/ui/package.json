@@ -14,7 +14,11 @@
     "@kicad-web-gui/protocol": "*",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "three": "^0.170.0",
     "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@types/three": "^0.170.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit"

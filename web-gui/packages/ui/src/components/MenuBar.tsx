@@ -93,6 +93,9 @@ export const MenuBar: React.FC = () => {
           { id: 'edit.redo', labelKey: 'commands.redo', shortcut: 'Ctrl+Shift+Z' },
           null,
           { id: 'edit.rotate', labelKey: 'commands.rotate', shortcut: 'R' },
+          ...(kind === 'pcb'
+            ? [{ id: 'edit.flip', labelKey: 'commands.flip', shortcut: 'F' } as MenuEntrySpec]
+            : []),
           { id: 'edit.delete', labelKey: 'commands.delete', shortcut: 'Del' },
         ],
       },
@@ -108,6 +111,12 @@ export const MenuBar: React.FC = () => {
           null,
           { id: 'view.toggleLeft', labelKey: 'commands.toggleLeftPanel', shortcut: 'Ctrl+B' },
           { id: 'view.toggleRight', labelKey: 'commands.toggleRightPanel', shortcut: 'Ctrl+Alt+B' },
+          ...(kind === 'pcb'
+            ? [
+                null,
+                { id: 'view.toggle3d', labelKey: 'commands.toggle3d', shortcut: 'Alt+3' } as MenuEntrySpec,
+              ]
+            : []),
           null,
           { id: 'view.toggleGrid', labelKey: 'commands.toggleGrid', shortcut: 'G' },
           { id: 'view.gridOptions', labelKey: 'commands.gridOptions' },
@@ -150,6 +159,9 @@ export const MenuBar: React.FC = () => {
           { id: 'tools.gotoSch', labelKey: 'commands.gotoSch' },
           { id: 'tools.gotoSym', labelKey: 'commands.gotoSym' },
           { id: 'tools.gotoFp', labelKey: 'commands.gotoFp' },
+          ...(kind === 'pcb' || kind === 'sch'
+            ? [{ id: 'tools.crossProbe', labelKey: 'commands.crossProbe' } as MenuEntrySpec]
+            : []),
           null,
           { id: 'tools.updatePcbFromSch', labelKey: 'commands.updatePcbFromSch', shortcut: 'F8' },
           null,

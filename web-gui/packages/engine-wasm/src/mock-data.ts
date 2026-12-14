@@ -7,8 +7,12 @@ import type {
   NetItem,
   NetPinRef,
   ObjectAppearance,
+  Pcb3dEmbeddedFile,
+  Pcb3dGraphic,
+  Pcb3dModelSpec,
   SheetTreeNode,
 } from '@kicad-web-gui/protocol';
+import { computeFootprintLocalBounds, roundMm } from './pcb3d-ops';
 
 // ============================================================================
 // S-Expression AST & Parser / Serializer
@@ -274,9 +278,24 @@ export interface ScenePad {
   angle: number;
   widthMm: number;
   heightMm: number;
+  roundrectRatio?: number;
   drillMm: number;
+  drillHeightMm?: number;
   layers: string[];
   netName?: string;
+}
+
+export interface SceneFootprintText {
+  nodeKind: 'fp_text' | 'property';
+  key: string;
+  value: string;
+  xMm: number;
+  yMm: number;
+  angle: number;
+  layer: string;
+  justifyMirror: boolean;
+  hasAt: boolean;
+  hasEffects: boolean;
 }
 
 export interface SceneItem {
@@ -294,6 +313,8 @@ export interface SceneItem {
   heightMm: number;
   footprint?: string;
   libraryId?: string;
+  schematicPath?: string;
+  locked?: boolean;
   datasheet?: string;
   description?: string;
   dnp?: boolean;
@@ -301,6 +322,7 @@ export interface SceneItem {
   onBoard?: boolean;
   netName?: string;
   drillMm?: number;
+  viaLayers?: string[];
   electricalType?: string;
   userFields?: Record<string, string>;
   /** Normalized instance path -> Reference override (e.g., R201 vs R301) */
@@ -310,10 +332,15 @@ export interface SceneItem {
   sheetTargetInstancePath?: string;
   pins?: ScenePin[];
   pads?: ScenePad[];
+  boundsLocalMm?: { minX: number; minY: number; maxX: number; maxY: number };
+  footprintGraphics?: Pcb3dGraphic[];
+  footprintTexts?: SceneFootprintText[];
+  models?: Pcb3dModelSpec[];
 }
 
 export interface SceneLine {
   id: string;
+  uuid?: string;
   pointsMm: Array<[number, number]>;
   layer: string | null; // null on sch/sym, layer id on pcb/fp
   widthMm: number;
@@ -380,6 +407,8 @@ export interface SceneModel {
   rects: SceneRect[];
   zones: SceneZone[];
   boardOutlineMm: Array<[number, number]> | null;
+  boardGraphics?: Pcb3dGraphic[];
+  embeddedFiles?: Pcb3dEmbeddedFile[];
   meta: SceneDocumentMeta;
 }
 
@@ -911,6 +940,181 @@ export function parseSchematicAst(ast: SExprList): {
   };
 }
 
+function resolveNetNodeName(
+  netNode: SExprList | undefined,
+  netIdToName: ReadonlyMap<number, string>,
+): string | undefined {
+  if (!netNode || netNode.items.length < 2) return undefined;
+  if (netNode.items.length >= 3) {
+    const explicit = atomVal(netNode.items[2]);
+    if (explicit) return explicit;
+    const id = numVal(netNode.items[1], -1);
+    return id > 0 ? netIdToName.get(id) : undefined;
+  }
+  const arg = netNode.items[1];
+  const raw = atomVal(arg);
+  if (raw === null || raw === '') return undefined;
+  if (arg.type === 'atom' && !arg.quoted && /^\d+$/.test(raw)) {
+    const id = Number(raw);
+    return id > 0 ? netIdToName.get(id) : undefined;
+  }
+  return raw;
+}
+
+function cleanZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function parseXyz(container: SExprList | undefined, defaultVal: number): { x: number; y: number; z: number } {
+  const xyz = container ? findChildList(container, 'xyz') : undefined;
+  if (!xyz) return { x: defaultVal, y: defaultVal, z: defaultVal };
+  return {
+    x: cleanZero(numVal(xyz.items[1], defaultVal)),
+    y: cleanZero(numVal(xyz.items[2], defaultVal)),
+    z: cleanZero(numVal(xyz.items[3], defaultVal)),
+  };
+}
+
+function parseStrokeWidth(node: SExprList, fallback = 0.12): number {
+  const strokeNode = findChildList(node, 'stroke');
+  const wNode = (strokeNode ? findChildList(strokeNode, 'width') : undefined) ?? findChildList(node, 'width');
+  return wNode ? numVal(wNode.items[1], fallback) : fallback;
+}
+
+function parseFillFlag(node: SExprList): boolean {
+  const fillNode = findChildList(node, 'fill');
+  if (!fillNode) return false;
+  const v = atomVal(fillNode.items[1]);
+  return v === 'yes' || v === 'solid';
+}
+
+function tessellateArc(
+  sx: number,
+  sy: number,
+  mx: number,
+  my: number,
+  ex: number,
+  ey: number,
+  steps = 20,
+): Array<[number, number]> {
+  const d = 2 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my));
+  if (Math.abs(d) < 1e-9) {
+    return [
+      [sx, sy],
+      [mx, my],
+      [ex, ey],
+    ];
+  }
+  const s2 = sx * sx + sy * sy;
+  const m2 = mx * mx + my * my;
+  const e2 = ex * ex + ey * ey;
+  const cx = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d;
+  const cy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d;
+  const r = Math.hypot(sx - cx, sy - cy);
+  const aStart = Math.atan2(sy - cy, sx - cx);
+  const aMid = Math.atan2(my - cy, mx - cx);
+  const aEnd = Math.atan2(ey - cy, ex - cx);
+  const twoPi = Math.PI * 2;
+  const ccwEnd = (((aEnd - aStart) % twoPi) + twoPi) % twoPi;
+  const ccwMid = (((aMid - aStart) % twoPi) + twoPi) % twoPi;
+  const sweep = ccwMid <= ccwEnd ? ccwEnd : ccwEnd - twoPi;
+
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i <= steps; i++) {
+    const a = aStart + (sweep * i) / steps;
+    pts.push([roundMm(cx + r * Math.cos(a)), roundMm(cy + r * Math.sin(a))]);
+  }
+  return pts;
+}
+
+function tessellateCircle(cx: number, cy: number, ex: number, ey: number, steps = 48): Array<[number, number]> {
+  const r = Math.hypot(ex - cx, ey - cy);
+  const pts: Array<[number, number]> = [];
+  for (let i = 0; i <= steps; i++) {
+    const a = (Math.PI * 2 * i) / steps;
+    pts.push([roundMm(cx + r * Math.cos(a)), roundMm(cy + r * Math.sin(a))]);
+  }
+  return pts;
+}
+
+function parsePcbGraphicNode(node: SExprList, tag: string, defaultLayer: string): Pcb3dGraphic | null {
+  const layerNode = findChildList(node, 'layer');
+  const layer = layerNode ? (atomVal(layerNode.items[1]) ?? defaultLayer) : defaultLayer;
+  const widthMm = parseStrokeWidth(node, 0.12);
+  if (tag === 'fp_line' || tag === 'gr_line') {
+    const s = findChildList(node, 'start');
+    const e = findChildList(node, 'end');
+    if (!s || !e) return null;
+    return {
+      kind: 'line',
+      layer,
+      widthMm,
+      pointsMm: [
+        [numVal(s.items[1]), numVal(s.items[2])],
+        [numVal(e.items[1]), numVal(e.items[2])],
+      ],
+    };
+  }
+  if (tag === 'fp_rect' || tag === 'gr_rect') {
+    const s = findChildList(node, 'start');
+    const e = findChildList(node, 'end');
+    if (!s || !e) return null;
+    return {
+      kind: 'rect',
+      layer,
+      widthMm,
+      fill: parseFillFlag(node),
+      pointsMm: [
+        [numVal(s.items[1]), numVal(s.items[2])],
+        [numVal(e.items[1]), numVal(e.items[2])],
+      ],
+    };
+  }
+  if (tag === 'fp_circle' || tag === 'gr_circle') {
+    const c = findChildList(node, 'center');
+    const e = findChildList(node, 'end');
+    if (!c || !e) return null;
+    return {
+      kind: 'circle',
+      layer,
+      widthMm,
+      fill: parseFillFlag(node),
+      pointsMm: [
+        [numVal(c.items[1]), numVal(c.items[2])],
+        [numVal(e.items[1]), numVal(e.items[2])],
+      ],
+    };
+  }
+  if (tag === 'fp_arc' || tag === 'gr_arc') {
+    const s = findChildList(node, 'start');
+    const m = findChildList(node, 'mid');
+    const e = findChildList(node, 'end');
+    if (!s || !m || !e) return null;
+    return {
+      kind: 'arc',
+      layer,
+      widthMm,
+      pointsMm: [
+        [numVal(s.items[1]), numVal(s.items[2])],
+        [numVal(m.items[1]), numVal(m.items[2])],
+        [numVal(e.items[1]), numVal(e.items[2])],
+      ],
+    };
+  }
+  if (tag === 'fp_poly' || tag === 'gr_poly') {
+    const pts = parsePts(node);
+    if (pts.length < 2) return null;
+    return {
+      kind: 'poly',
+      layer,
+      widthMm,
+      fill: parseFillFlag(node),
+      pointsMm: pts,
+    };
+  }
+  return null;
+}
+
 export function parsePcbAst(ast: SExprList): {
   model: SceneModel;
   hasInlineGeometry: boolean;
@@ -922,11 +1126,13 @@ export function parsePcbAst(ast: SExprList): {
   const demoTag = demoNode ? (atomVal(demoNode.items[1]) ?? null) : null;
 
   const netIdToName = new Map<number, string>();
+  const allNetNames = new Set<string>();
   for (const netNode of childLists(ast, 'net')) {
     const id = numVal(netNode.items[1], -1);
     const name = atomVal(netNode.items[2]) ?? '';
     if (id >= 0 && name) {
       netIdToName.set(id, name);
+      allNetNames.add(name);
     }
   }
 
@@ -936,6 +1142,8 @@ export function parsePcbAst(ast: SExprList): {
   const circles: SceneCircle[] = [];
   const rects: SceneRect[] = [];
   const zones: SceneZone[] = [];
+  const boardGraphics: Pcb3dGraphic[] = [];
+  const embeddedFiles: Pcb3dEmbeddedFile[] = [];
 
   // Footprints (KiCad 6-10) or legacy modules
   const fpNodes = [...childLists(ast, 'footprint'), ...childLists(ast, 'module')];
@@ -946,6 +1154,25 @@ export function parsePcbAst(ast: SExprList): {
     const at = parseAt(fp);
     const uuidNode = findChildList(fp, 'uuid') ?? findChildList(fp, 'tstamp');
     const uuid = uuidNode ? (atomVal(uuidNode.items[1]) ?? `fp-${index}`) : `fp-${index}`;
+    const pathNode = findChildList(fp, 'path');
+    const schematicPath = pathNode ? (atomVal(pathNode.items[1]) ?? undefined) : undefined;
+    const lockedNode = findChildList(fp, 'locked');
+    const locked = lockedNode
+      ? atomVal(lockedNode.items[1]) === 'yes'
+      : fp.items.some((it) => it.type === 'atom' && it.value === 'locked');
+
+    const attrNode = findChildList(fp, 'attr');
+    let dnp = findChildList(fp, 'dnp') ? atomVal(findChildList(fp, 'dnp')?.items[1]) === 'yes' : false;
+    let excludeFromBom = findChildList(fp, 'exclude_from_bom')
+      ? atomVal(findChildList(fp, 'exclude_from_bom')?.items[1]) === 'yes'
+      : false;
+    if (attrNode) {
+      for (const a of attrNode.items.slice(1)) {
+        const av = atomVal(a);
+        if (av === 'dnp') dnp = true;
+        if (av === 'exclude_from_bom') excludeFromBom = true;
+      }
+    }
 
     const props = parsePropertiesMap(fp);
     let ref = props['Reference'] ?? '';
@@ -966,9 +1193,27 @@ export function parsePcbAst(ast: SExprList): {
       const pat = parseAt(pad);
       const sizeNode = findChildList(pad, 'size');
       const drillNode = findChildList(pad, 'drill');
+      const rrNode = findChildList(pad, 'roundrect_rratio');
       const layersNode = findChildList(pad, 'layers');
       const netNode = findChildList(pad, 'net');
       const padLayers = layersNode ? layersNode.items.slice(1).map((x) => atomVal(x) ?? '').filter(Boolean) : [layer];
+      let drillMm = 0;
+      let drillHeightMm: number | undefined;
+      if (drillNode) {
+        const first = atomVal(drillNode.items[1]);
+        if (first === 'oval') {
+          drillMm = numVal(drillNode.items[2], 0);
+          drillHeightMm = numVal(drillNode.items[3], drillMm);
+        } else {
+          drillMm = numVal(drillNode.items[1], 0);
+          if (drillNode.items[2]) {
+            const dh = numVal(drillNode.items[2], 0);
+            if (dh > 0) drillHeightMm = dh;
+          }
+        }
+      }
+      const netName = resolveNetNodeName(netNode, netIdToName);
+      if (netName) allNetNames.add(netName);
       return {
         number: pNum,
         padType: pType,
@@ -978,14 +1223,82 @@ export function parsePcbAst(ast: SExprList): {
         angle: pat.angle,
         widthMm: sizeNode ? numVal(sizeNode.items[1], 1.2) : 1.2,
         heightMm: sizeNode ? numVal(sizeNode.items[2], 1.2) : 1.2,
-        drillMm: drillNode ? numVal(drillNode.items[1], 0) : 0,
+        ...(rrNode ? { roundrectRatio: numVal(rrNode.items[1], 0.25) } : {}),
+        drillMm,
+        ...(drillHeightMm !== undefined ? { drillHeightMm } : {}),
         layers: padLayers,
-        netName: netNode ? (atomVal(netNode.items[2]) ?? netIdToName.get(numVal(netNode.items[1], -1))) : undefined,
+        netName,
+      };
+    });
+
+    const footprintGraphics: Pcb3dGraphic[] = [];
+    const footprintTexts: SceneFootprintText[] = [];
+    for (const child of fp.items.slice(1)) {
+      if (child.type !== 'list') continue;
+      const tag = listTag(child);
+      if (tag === 'fp_line' || tag === 'fp_rect' || tag === 'fp_circle' || tag === 'fp_arc' || tag === 'fp_poly') {
+        const g = parsePcbGraphicNode(child, tag, layer === 'B.Cu' ? 'B.SilkS' : 'F.SilkS');
+        if (g) footprintGraphics.push(g);
+      } else if (tag === 'fp_text' || tag === 'property') {
+        const key = atomVal(child.items[1]) ?? '';
+        const val = atomVal(child.items[2]) ?? '';
+        const hasAt = Boolean(findChildList(child, 'at'));
+        const tat = parseAt(child);
+        const lNode = findChildList(child, 'layer');
+        const effNode = findChildList(child, 'effects');
+        const justNode = effNode ? findChildList(effNode, 'justify') : undefined;
+        const justifyMirror = Boolean(
+          justNode && justNode.items.slice(1).some((it) => atomVal(it) === 'mirror'),
+        );
+        footprintTexts.push({
+          nodeKind: tag,
+          key,
+          value: val,
+          xMm: tat.x,
+          yMm: tat.y,
+          angle: tat.angle,
+          layer: lNode ? (atomVal(lNode.items[1]) ?? 'F.SilkS') : 'F.SilkS',
+          justifyMirror,
+          hasAt,
+          hasEffects: Boolean(effNode),
+        });
+      }
+    }
+
+    const models: Pcb3dModelSpec[] = childLists(fp, 'model').map((m, mi) => {
+      const mPath = atomVal(m.items[1]) ?? '';
+      const hideNode = findChildList(m, 'hide');
+      const hidden = hideNode
+        ? atomVal(hideNode.items[1]) === 'yes'
+        : m.items.some((it) => it.type === 'atom' && it.value === 'hide');
+      return {
+        index: mi,
+        path: mPath,
+        ...(hidden ? { hidden: true } : {}),
+        offsetMm: parseXyz(findChildList(m, 'offset'), 0),
+        scale: parseXyz(findChildList(m, 'scale'), 1),
+        rotateDeg: parseXyz(findChildList(m, 'rotate'), 0),
       };
     });
 
     const { shape, kind } = inferPcbShape(ref, libId, value, pads.length);
-    const [w, h] = shapeDefaultSizeMm(shape);
+    const [defaultW, defaultH] = shapeDefaultSizeMm(shape);
+    const boundsLocalMm = computeFootprintLocalBounds(
+      pads,
+      footprintGraphics,
+      defaultW,
+      defaultH,
+      at.angle,
+    );
+    const w =
+      pads.length > 0 || footprintGraphics.length > 0
+        ? Math.max(0.5, roundMm(boundsLocalMm.maxX - boundsLocalMm.minX))
+        : defaultW;
+    const h =
+      pads.length > 0 || footprintGraphics.length > 0
+        ? Math.max(0.5, roundMm(boundsLocalMm.maxY - boundsLocalMm.minY))
+        : defaultH;
+
     items.push({
       id: uuid,
       uuid,
@@ -1001,7 +1314,15 @@ export function parsePcbAst(ast: SExprList): {
       heightMm: h,
       footprint: libId,
       libraryId: libId,
+      ...(schematicPath ? { schematicPath } : {}),
+      ...(locked ? { locked: true } : {}),
+      ...(dnp ? { dnp: true } : {}),
+      ...(excludeFromBom ? { excludeFromBom: true } : {}),
       pads,
+      boundsLocalMm,
+      footprintGraphics,
+      footprintTexts,
+      models,
     });
   });
 
@@ -1012,17 +1333,21 @@ export function parsePcbAst(ast: SExprList): {
     const widthNode = findChildList(seg, 'width');
     const layerNode = findChildList(seg, 'layer');
     const netNode = findChildList(seg, 'net');
+    const uuidNode = findChildList(seg, 'uuid') ?? findChildList(seg, 'tstamp');
+    const segUuid = uuidNode ? (atomVal(uuidNode.items[1]) ?? undefined) : undefined;
     if (start && end) {
-      const netId = netNode ? numVal(netNode.items[1], -1) : -1;
+      const netName = resolveNetNodeName(netNode, netIdToName);
+      if (netName) allNetNames.add(netName);
       lines.push({
-        id: `seg-${idx}`,
+        id: segUuid ?? `seg-${idx}`,
+        ...(segUuid ? { uuid: segUuid } : {}),
         pointsMm: [
           [numVal(start.items[1]), numVal(start.items[2])],
           [numVal(end.items[1]), numVal(end.items[2])],
         ],
         layer: layerNode ? (atomVal(layerNode.items[1]) ?? 'F.Cu') : 'F.Cu',
         widthMm: widthNode ? numVal(widthNode.items[1], 0.25) : 0.25,
-        netName: netIdToName.get(netId),
+        netName,
         kind: 'track',
       });
     }
@@ -1034,8 +1359,13 @@ export function parsePcbAst(ast: SExprList): {
     const sizeNode = findChildList(v, 'size');
     const drillNode = findChildList(v, 'drill');
     const netNode = findChildList(v, 'net');
+    const layersNode = findChildList(v, 'layers');
     const uuidNode = findChildList(v, 'uuid');
-    const netId = netNode ? numVal(netNode.items[1], -1) : -1;
+    const netName = resolveNetNodeName(netNode, netIdToName);
+    if (netName) allNetNames.add(netName);
+    const viaLayers = layersNode
+      ? layersNode.items.slice(1).map((x) => atomVal(x) ?? '').filter(Boolean)
+      : ['F.Cu', 'B.Cu'];
     const dia = sizeNode ? numVal(sizeNode.items[1], 0.8) : 0.8;
     const drill = drillNode ? numVal(drillNode.items[1], 0.4) : 0.4;
     const uuid = uuidNode ? (atomVal(uuidNode.items[1]) ?? `via-${idx}`) : `via-${idx}`;
@@ -1053,64 +1383,135 @@ export function parsePcbAst(ast: SExprList): {
       widthMm: dia,
       heightMm: dia,
       drillMm: drill,
-      netName: netIdToName.get(netId),
+      viaLayers,
+      netName,
     });
   });
 
-  // Graphic lines & Edge.Cuts
+  // Graphic lines, rects, arcs, circles, polys & Edge.Cuts
   const edgeSegments: Array<[[number, number], [number, number]]> = [];
+  let directOutline: Array<[number, number]> | null = null;
+
   childLists(ast, 'gr_line').forEach((gl, idx) => {
-    const start = findChildList(gl, 'start');
-    const end = findChildList(gl, 'end');
-    const layerNode = findChildList(gl, 'layer');
-    const strokeNode = findChildList(gl, 'stroke');
-    const widthNode = (strokeNode ? findChildList(strokeNode, 'width') : undefined) ?? findChildList(gl, 'width');
-    const layer = layerNode ? (atomVal(layerNode.items[1]) ?? 'Dwgs.User') : 'Dwgs.User';
-    if (start && end) {
-      const p1: [number, number] = [numVal(start.items[1]), numVal(start.items[2])];
-      const p2: [number, number] = [numVal(end.items[1]), numVal(end.items[2])];
-      if (layer === 'Edge.Cuts') {
-        edgeSegments.push([p1, p2]);
-      } else {
-        lines.push({
-          id: `grline-${idx}`,
-          pointsMm: [p1, p2],
-          layer,
-          widthMm: widthNode ? numVal(widthNode.items[1], 0.15) : 0.15,
-          kind: 'graphic',
-        });
-      }
+    const g = parsePcbGraphicNode(gl, 'gr_line', 'Dwgs.User');
+    if (!g) return;
+    const [p1, p2] = g.pointsMm;
+    if (g.layer === 'Edge.Cuts') {
+      edgeSegments.push([p1, p2]);
+    } else {
+      boardGraphics.push(g);
+      lines.push({
+        id: `grline-${idx}`,
+        pointsMm: [p1, p2],
+        layer: g.layer,
+        widthMm: g.widthMm,
+        kind: 'graphic',
+      });
     }
   });
 
   childLists(ast, 'gr_rect').forEach((gr, idx) => {
-    const start = findChildList(gr, 'start');
-    const end = findChildList(gr, 'end');
-    const layerNode = findChildList(gr, 'layer');
-    const layer = layerNode ? (atomVal(layerNode.items[1]) ?? 'Edge.Cuts') : 'Edge.Cuts';
-    if (start && end) {
-      const x1 = numVal(start.items[1]);
-      const y1 = numVal(start.items[2]);
-      const x2 = numVal(end.items[1]);
-      const y2 = numVal(end.items[2]);
-      if (layer === 'Edge.Cuts') {
-        edgeSegments.push(
-          [[x1, y1], [x2, y1]],
-          [[x2, y1], [x2, y2]],
-          [[x2, y2], [x1, y2]],
-          [[x1, y2], [x1, y1]],
-        );
-      } else {
-        rects.push({
-          id: `grrect-${idx}`,
-          xMm: Math.min(x1, x2),
-          yMm: Math.min(y1, y2),
-          widthMm: Math.abs(x2 - x1),
-          heightMm: Math.abs(y2 - y1),
-          layer,
-          widthStrokeMm: 0.15,
-        });
+    const g = parsePcbGraphicNode(gr, 'gr_rect', 'Edge.Cuts');
+    if (!g) return;
+    const [[x1, y1], [x2, y2]] = g.pointsMm;
+    if (g.layer === 'Edge.Cuts') {
+      edgeSegments.push(
+        [[x1, y1], [x2, y1]],
+        [[x2, y1], [x2, y2]],
+        [[x2, y2], [x1, y2]],
+        [[x1, y2], [x1, y1]],
+      );
+    } else {
+      boardGraphics.push(g);
+      rects.push({
+        id: `grrect-${idx}`,
+        xMm: Math.min(x1, x2),
+        yMm: Math.min(y1, y2),
+        widthMm: Math.abs(x2 - x1),
+        heightMm: Math.abs(y2 - y1),
+        layer: g.layer,
+        widthStrokeMm: g.widthMm,
+        fill: g.fill,
+      });
+    }
+  });
+
+  childLists(ast, 'gr_arc').forEach((ga, idx) => {
+    const g = parsePcbGraphicNode(ga, 'gr_arc', 'Dwgs.User');
+    if (!g || g.pointsMm.length < 3) return;
+    const polyPts = tessellateArc(
+      g.pointsMm[0][0],
+      g.pointsMm[0][1],
+      g.pointsMm[1][0],
+      g.pointsMm[1][1],
+      g.pointsMm[2][0],
+      g.pointsMm[2][1],
+    );
+    if (g.layer === 'Edge.Cuts') {
+      for (let i = 0; i < polyPts.length - 1; i++) {
+        edgeSegments.push([polyPts[i], polyPts[i + 1]]);
       }
+    } else {
+      boardGraphics.push(g);
+      lines.push({
+        id: `grarc-${idx}`,
+        pointsMm: polyPts,
+        layer: g.layer,
+        widthMm: g.widthMm,
+        kind: 'graphic',
+      });
+    }
+  });
+
+  childLists(ast, 'gr_circle').forEach((gc, idx) => {
+    const g = parsePcbGraphicNode(gc, 'gr_circle', 'Dwgs.User');
+    if (!g || g.pointsMm.length < 2) return;
+    const [cx, cy] = g.pointsMm[0];
+    const [ex, ey] = g.pointsMm[1];
+    if (g.layer === 'Edge.Cuts') {
+      const polyPts = tessellateCircle(cx, cy, ex, ey);
+      if (edgeSegments.length === 0 && !directOutline) {
+        directOutline = polyPts;
+      } else {
+        for (let i = 0; i < polyPts.length - 1; i++) {
+          edgeSegments.push([polyPts[i], polyPts[i + 1]]);
+        }
+      }
+    } else {
+      boardGraphics.push(g);
+      circles.push({
+        id: `grcircle-${idx}`,
+        xMm: cx,
+        yMm: cy,
+        radiusMm: Math.hypot(ex - cx, ey - cy),
+        layer: g.layer,
+        widthMm: g.widthMm,
+        stroke: '#e3c78a',
+      });
+    }
+  });
+
+  childLists(ast, 'gr_poly').forEach((gp, idx) => {
+    const g = parsePcbGraphicNode(gp, 'gr_poly', 'Dwgs.User');
+    if (!g || g.pointsMm.length < 2) return;
+    if (g.layer === 'Edge.Cuts') {
+      const pts = g.pointsMm;
+      if (edgeSegments.length === 0 && !directOutline && pts.length >= 3) {
+        directOutline = [...pts, pts[0]];
+      } else {
+        for (let i = 0; i < pts.length; i++) {
+          edgeSegments.push([pts[i], pts[(i + 1) % pts.length]]);
+        }
+      }
+    } else {
+      boardGraphics.push(g);
+      lines.push({
+        id: `grpoly-${idx}`,
+        pointsMm: [...g.pointsMm, g.pointsMm[0]],
+        layer: g.layer,
+        widthMm: g.widthMm,
+        kind: 'graphic',
+      });
     }
   });
 
@@ -1131,24 +1532,54 @@ export function parsePcbAst(ast: SExprList): {
     }
   });
 
-  // Zones
+  // Zones (supports KiCad 6-8 net_name and KiCad 9-10 inline net + layer/layers)
   childLists(ast, 'zone').forEach((z, idx) => {
     const netNameNode = findChildList(z, 'net_name');
+    const netNode = findChildList(z, 'net');
     const layerNode = findChildList(z, 'layer');
-    const polyNode = findChildList(z, 'polygon');
+    const layersNode = findChildList(z, 'layers');
+    const polyNode = findChildList(z, 'polygon') ?? findChildList(z, 'filled_polygon');
     const pts = polyNode ? parsePts(polyNode) : [];
+    const netName =
+      (netNameNode ? (atomVal(netNameNode.items[1]) ?? '') : '') ||
+      resolveNetNodeName(netNode, netIdToName) ||
+      '';
+    if (netName) allNetNames.add(netName);
+    const layer =
+      (layerNode ? atomVal(layerNode.items[1]) : null) ??
+      (layersNode ? atomVal(layersNode.items[1]) : null) ??
+      'F.Cu';
     if (pts.length >= 3) {
       zones.push({
         id: `zone-${idx}`,
-        netName: netNameNode ? (atomVal(netNameNode.items[1]) ?? '') : '',
-        layer: layerNode ? (atomVal(layerNode.items[1]) ?? 'F.Cu') : 'F.Cu',
+        netName,
+        layer,
         pointsMm: pts,
       });
     }
   });
 
+  // Embedded files (top-level data payloads)
+  for (const ef of childLists(ast, 'embedded_files')) {
+    for (const f of childLists(ef, 'file')) {
+      const name = atomVal(findChildList(f, 'name')?.items[1]) ?? '';
+      const type = atomVal(findChildList(f, 'type')?.items[1]) ?? 'model';
+      const dataNode = findChildList(f, 'data');
+      const dataRaw = dataNode
+        ? dataNode.items
+            .slice(1)
+            .map((it) => atomVal(it) ?? '')
+            .filter(Boolean)
+            .join('\n')
+        : '';
+      if (name) {
+        embeddedFiles.push({ name, type, dataRaw });
+      }
+    }
+  }
+
   // Chain Edge.Cuts segments into a polygon outline if possible, else keep as lines
-  let boardOutlineMm: Array<[number, number]> | null = null;
+  let boardOutlineMm: Array<[number, number]> | null = directOutline;
   if (edgeSegments.length >= 3) {
     const outline: Array<[number, number]> = [edgeSegments[0][0], edgeSegments[0][1]];
     const remaining = edgeSegments.slice(1);
@@ -1205,11 +1636,13 @@ export function parsePcbAst(ast: SExprList): {
       rects,
       zones,
       boardOutlineMm,
+      boardGraphics,
+      embeddedFiles,
       meta,
     },
     hasInlineGeometry,
     demoTag,
-    netNames: [...new Set(netIdToName.values())].filter(Boolean),
+    netNames: [...allNetNames].filter(Boolean),
   };
 }
 
@@ -2467,6 +2900,78 @@ function buildSchSymbolAst(it: SceneItem, activeInstancePath: string): SExprList
   return sym;
 }
 
+function setXyPair(node: SExprList, tag: string, pt: [number, number]): void {
+  const xs = String(Number(pt[0].toFixed(4)));
+  const ys = String(Number(pt[1].toFixed(4)));
+  const child = findChildList(node, tag);
+  if (child) {
+    child.items = [makeAtom(tag), makeAtom(xs), makeAtom(ys)];
+  } else {
+    node.items.push(makeList(tag, makeAtom(xs), makeAtom(ys)));
+  }
+}
+
+function setXyzInAst(
+  parent: SExprList,
+  containerTag: string,
+  vec: { x: number; y: number; z: number },
+): void {
+  const xs = String(Number(vec.x.toFixed(4)));
+  const ys = String(Number(vec.y.toFixed(4)));
+  const zs = String(Number(vec.z.toFixed(4)));
+  let container = findChildList(parent, containerTag);
+  if (!container) {
+    container = makeList(containerTag);
+    parent.items.push(container);
+  }
+  const xyz = findChildList(container, 'xyz');
+  if (xyz) {
+    xyz.items = [makeAtom('xyz'), makeAtom(xs), makeAtom(ys), makeAtom(zs)];
+  } else {
+    container.items.push(makeList('xyz', makeAtom(xs), makeAtom(ys), makeAtom(zs)));
+  }
+}
+
+function setJustifyMirrorInAst(node: SExprList, mirror: boolean, hasEffects = true): void {
+  let eff = findChildList(node, 'effects');
+  if (!eff) {
+    if (!mirror) return;
+    eff = makeList('effects');
+    node.items.push(eff);
+  }
+  let just = findChildList(eff, 'justify');
+  if (mirror) {
+    if (!just) {
+      just = makeList('justify', makeAtom('mirror'));
+      eff.items.push(just);
+    } else if (!just.items.slice(1).some((it) => atomVal(it) === 'mirror')) {
+      just.items.push(makeAtom('mirror'));
+    }
+  } else if (just) {
+    just.items = [
+      just.items[0],
+      ...just.items.slice(1).filter((it) => atomVal(it) !== 'mirror'),
+    ];
+    if (just.items.length <= 1) {
+      eff.items = eff.items.filter((it) => it !== just);
+    }
+    if (!hasEffects && eff.items.length <= 1) {
+      node.items = node.items.filter((it) => it !== eff);
+    }
+  }
+}
+
+function buildModelAst(m: Pcb3dModelSpec): SExprList {
+  const node = makeList('model', makeAtom(m.path, true));
+  if (m.hidden) {
+    node.items.push(makeList('hide', makeAtom('yes')));
+  }
+  setXyzInAst(node, 'offset', m.offsetMm);
+  setXyzInAst(node, 'scale', m.scale);
+  setXyzInAst(node, 'rotate', m.rotateDeg);
+  return node;
+}
+
 function buildPcbFootprintAst(it: SceneItem): SExprList {
   const fp = makeList(
     'footprint',
@@ -2475,21 +2980,43 @@ function buildPcbFootprintAst(it: SceneItem): SExprList {
     makeList('uuid', makeAtom(it.uuid, true)),
     makeList('at', makeAtom(String(Number(it.xMm.toFixed(4)))), makeAtom(String(Number(it.yMm.toFixed(4)))), makeAtom(String(it.angle))),
   );
+  if (it.schematicPath) {
+    fp.items.push(makeList('path', makeAtom(it.schematicPath, true)));
+  }
   upsertPropertyInAst(fp, 'Reference', it.ref);
   upsertPropertyInAst(fp, 'Value', it.value);
   if (it.pads && it.pads.length > 0) {
     for (const p of it.pads) {
-      fp.items.push(
-        makeList(
-          'pad',
-          makeAtom(p.number, true),
-          makeAtom(p.padType),
-          makeAtom(p.shape),
-          makeList('at', makeAtom(String(p.xMm)), makeAtom(String(p.yMm)), makeAtom(String(p.angle))),
-          makeList('size', makeAtom(String(p.widthMm)), makeAtom(String(p.heightMm))),
-          makeList('layers', ...p.layers.map((l) => makeAtom(l, true))),
-        ),
+      const padNode = makeList(
+        'pad',
+        makeAtom(p.number, true),
+        makeAtom(p.padType),
+        makeAtom(p.shape),
+        makeList('at', makeAtom(String(p.xMm)), makeAtom(String(p.yMm)), makeAtom(String(p.angle))),
+        makeList('size', makeAtom(String(p.widthMm)), makeAtom(String(p.heightMm))),
+        makeList('layers', ...p.layers.map((l) => makeAtom(l, true))),
       );
+      if (p.drillMm > 0) {
+        if (p.drillHeightMm && p.drillHeightMm > 0) {
+          padNode.items.push(
+            makeList('drill', makeAtom('oval'), makeAtom(String(p.drillMm)), makeAtom(String(p.drillHeightMm))),
+          );
+        } else {
+          padNode.items.push(makeList('drill', makeAtom(String(p.drillMm))));
+        }
+      }
+      if (p.roundrectRatio !== undefined) {
+        padNode.items.push(makeList('roundrect_rratio', makeAtom(String(p.roundrectRatio))));
+      }
+      if (p.netName) {
+        padNode.items.push(makeList('net', makeAtom(p.netName, true)));
+      }
+      fp.items.push(padNode);
+    }
+  }
+  if (it.models && it.models.length > 0) {
+    for (const m of it.models) {
+      fp.items.push(buildModelAst(m));
     }
   }
   return fp;
@@ -2641,11 +3168,116 @@ export function serializeSceneToSExpr(
         const updated = fpItems.get(effectiveId);
         if (!updated) return false;
         handledFps.add(effectiveId);
+
         setAtInAst(child, updated.xMm, updated.yMm, updated.angle);
         upsertPropertyInAst(child, 'Reference', updated.ref);
         upsertPropertyInAst(child, 'Value', updated.value);
         const lNode = findChildList(child, 'layer');
         if (lNode && updated.layer) lNode.items[1] = makeAtom(updated.layer, true);
+
+        // Update child pads (at & layers)
+        if (updated.pads) {
+          const padNodes = childLists(child, 'pad');
+          for (let pi = 0; pi < padNodes.length && pi < updated.pads.length; pi++) {
+            const p = updated.pads[pi];
+            const padNode = padNodes[pi];
+            setAtInAst(padNode, p.xMm, p.yMm, p.angle);
+            const padLayerNode = findChildList(padNode, 'layers');
+            if (padLayerNode) {
+              padLayerNode.items = [makeAtom('layers'), ...p.layers.map((l) => makeAtom(l, true))];
+            }
+          }
+        }
+
+        // Update child graphics & texts in exact document order
+        let graphicIdx = 0;
+        let textIdx = 0;
+        let modelIdx = 0;
+        for (const sub of child.items.slice(1)) {
+          if (sub.type !== 'list') continue;
+          const subTag = listTag(sub);
+          if (
+            subTag === 'fp_line' ||
+            subTag === 'fp_rect' ||
+            subTag === 'fp_circle' ||
+            subTag === 'fp_arc' ||
+            subTag === 'fp_poly'
+          ) {
+            const g = updated.footprintGraphics?.[graphicIdx++];
+            if (!g) continue;
+            const glNode = findChildList(sub, 'layer');
+            if (glNode) glNode.items[1] = makeAtom(g.layer, true);
+            if ((subTag === 'fp_line' || subTag === 'fp_rect') && g.pointsMm.length >= 2) {
+              setXyPair(sub, 'start', g.pointsMm[0]);
+              setXyPair(sub, 'end', g.pointsMm[1]);
+            } else if (subTag === 'fp_circle' && g.pointsMm.length >= 2) {
+              setXyPair(sub, 'center', g.pointsMm[0]);
+              setXyPair(sub, 'end', g.pointsMm[1]);
+            } else if (subTag === 'fp_arc' && g.pointsMm.length >= 3) {
+              setXyPair(sub, 'start', g.pointsMm[0]);
+              setXyPair(sub, 'mid', g.pointsMm[1]);
+              setXyPair(sub, 'end', g.pointsMm[2]);
+            } else if (subTag === 'fp_poly' && g.pointsMm.length >= 2) {
+              const ptsNode = findChildList(sub, 'pts');
+              if (ptsNode) {
+                ptsNode.items = [
+                  makeAtom('pts'),
+                  ...g.pointsMm.map(([px, py]) =>
+                    makeList(
+                      'xy',
+                      makeAtom(String(Number(px.toFixed(4)))),
+                      makeAtom(String(Number(py.toFixed(4)))),
+                    ),
+                  ),
+                ];
+              }
+            }
+          } else if (subTag === 'fp_text' || subTag === 'property') {
+            const ft = updated.footprintTexts?.[textIdx++];
+            if (!ft) continue;
+            if (ft.hasAt || findChildList(sub, 'at')) {
+              setAtInAst(sub, ft.xMm, ft.yMm, ft.angle);
+            }
+            const tlNode = findChildList(sub, 'layer');
+            if (tlNode) tlNode.items[1] = makeAtom(ft.layer, true);
+            if (ft.hasEffects || ft.justifyMirror || findChildList(sub, 'effects')) {
+              setJustifyMirrorInAst(sub, ft.justifyMirror, ft.hasEffects);
+            }
+            if (subTag === 'fp_text') {
+              if (ft.key === 'reference') sub.items[2] = makeAtom(updated.ref, true);
+              else if (ft.key === 'value') sub.items[2] = makeAtom(updated.value, true);
+            }
+          } else if (subTag === 'model') {
+            const m = updated.models?.[modelIdx++];
+            if (!m) continue;
+            if (m.path) sub.items[1] = makeAtom(m.path, true);
+            setXyzInAst(sub, 'offset', m.offsetMm);
+            setXyzInAst(sub, 'scale', m.scale);
+            setXyzInAst(sub, 'rotate', m.rotateDeg);
+          }
+        }
+
+        // Remove any excess (model ...) nodes if updated.models has fewer entries than baseAst
+        const targetModelCount = updated.models?.length ?? 0;
+        if (modelIdx > targetModelCount) {
+          let seenModels = 0;
+          child.items = child.items.filter((sub) => {
+            if (sub.type === 'list' && listTag(sub) === 'model') {
+              return seenModels++ < targetModelCount;
+            }
+            return true;
+          });
+        }
+
+        if (updated.models && updated.models.length > modelIdx) {
+          for (let mi = modelIdx; mi < updated.models.length; mi++) {
+            const m = updated.models[mi];
+            if (m.path || m.offsetMm.x || m.offsetMm.y || m.offsetMm.z || m.rotateDeg.x || m.rotateDeg.y || m.rotateDeg.z || m.scale.x !== 1 || m.scale.y !== 1 || m.scale.z !== 1) {
+              child.items.push(buildModelAst(m));
+            }
+          }
+        }
+
         return true;
       }
       if (tag === 'via') {
@@ -2691,26 +3323,43 @@ export function serializeSceneToSExpr(
       const name = atomVal(netNode.items[2]) ?? '';
       if (id >= 0 && name) netNameToId.set(name, id);
     }
+    const usesNumericNetTable = netNameToId.size > 0;
 
     ast.items = ast.items.filter((child) => !(child.type === 'list' && listTag(child) === 'segment'));
+    const segNodes: SExprList[] = [];
     for (const l of model.lines) {
       if (l.kind === 'track' && l.pointsMm.length >= 2) {
-        const netId = l.netName ? (netNameToId.get(l.netName) ?? 0) : 0;
         for (let i = 0; i < l.pointsMm.length - 1; i++) {
           const [x1, y1] = l.pointsMm[i];
           const [x2, y2] = l.pointsMm[i + 1];
-          ast.items.push(
-            makeList(
-              'segment',
-              makeList('start', makeAtom(String(Number(x1.toFixed(3)))), makeAtom(String(Number(y1.toFixed(3))))),
-              makeList('end', makeAtom(String(Number(x2.toFixed(3)))), makeAtom(String(Number(y2.toFixed(3))))),
-              makeList('width', makeAtom(String(l.widthMm))),
-              makeList('layer', makeAtom(l.layer || 'F.Cu', true)),
-              makeList('net', makeAtom(String(netId))),
-            ),
+          const seg = makeList(
+            'segment',
+            makeList('start', makeAtom(String(Number(x1.toFixed(4)))), makeAtom(String(Number(y1.toFixed(4))))),
+            makeList('end', makeAtom(String(Number(x2.toFixed(4)))), makeAtom(String(Number(y2.toFixed(4))))),
+            makeList('width', makeAtom(String(l.widthMm))),
+            makeList('layer', makeAtom(l.layer || 'F.Cu', true)),
           );
+          if (usesNumericNetTable) {
+            const netId = l.netName ? (netNameToId.get(l.netName) ?? 0) : 0;
+            seg.items.push(makeList('net', makeAtom(String(netId))));
+          } else if (l.netName) {
+            seg.items.push(makeList('net', makeAtom(l.netName, true)));
+          }
+          if (l.uuid && i === 0) {
+            seg.items.push(makeList('uuid', makeAtom(l.uuid, true)));
+          }
+          segNodes.push(seg);
         }
       }
+    }
+
+    const embeddedIdx = ast.items.findIndex(
+      (child) => child.type === 'list' && listTag(child) === 'embedded_files',
+    );
+    if (embeddedIdx >= 0) {
+      ast.items.splice(embeddedIdx, 0, ...segNodes);
+    } else {
+      ast.items.push(...segNodes);
     }
 
     return encodeUtf8(serializeSExpr(ast) + '\n');

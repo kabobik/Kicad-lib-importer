@@ -212,6 +212,143 @@ export interface EngineViewportMount {
   container: HTMLElement;
 }
 
+export type ViewportMode = '2d' | '3d';
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type PcbAlignMode =
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom'
+  | 'center-x'
+  | 'center-y'
+  | 'distribute-x'
+  | 'distribute-y';
+
+export interface Pcb3dModelSpec {
+  index: number;
+  path: string;
+  hidden?: boolean;
+  offsetMm: Vec3;
+  scale: Vec3;
+  rotateDeg: Vec3;
+}
+
+export interface Pcb3dPadSpec {
+  number: string;
+  padType: string;       // 'smd' | 'thru_hole' | 'np_thru_hole' | 'connect'
+  shape: string;         // 'rect' | 'roundrect' | 'circle' | 'oval' | 'trapezoid' | 'custom'
+  xMm: number;           // footprint-local X (mm)
+  yMm: number;           // footprint-local Y (mm, KiCad Y-down)
+  angleDeg: number;      // pad angle (deg)
+  widthMm: number;
+  heightMm: number;
+  roundrectRatio?: number;
+  drillMm: number;
+  drillHeightMm?: number;
+  layers: string[];
+  netName?: string;
+}
+
+export interface Pcb3dGraphic {
+  kind: 'line' | 'rect' | 'circle' | 'arc' | 'poly';
+  layer: string;
+  widthMm: number;
+  fill?: boolean;
+  pointsMm: Array<[number, number]>; // line: [start, end]; rect: [start, end]; circle: [center, edge]; arc: [start, mid, end]; poly: vertices
+}
+
+export interface Pcb3dFootprint {
+  id: string;            // UUID (matches EngineOutlineItem.id)
+  ref: string;
+  value: string;
+  footprintLibId: string;
+  schematicPath?: string;
+  xMm: number;
+  yMm: number;
+  angleDeg: number;
+  layer: 'F.Cu' | 'B.Cu';
+  locked?: boolean;
+  dnp?: boolean;
+  excludeFromBom?: boolean;
+  boundsLocalMm: { minX: number; minY: number; maxX: number; maxY: number };
+  pads: Pcb3dPadSpec[];
+  graphics: Pcb3dGraphic[];
+  models: Pcb3dModelSpec[];
+}
+
+export interface Pcb3dTrack {
+  id: string;
+  startMm: [number, number];
+  endMm: [number, number];
+  widthMm: number;
+  layer: string;
+  netName?: string;
+}
+
+export interface Pcb3dVia {
+  id: string;
+  xMm: number;
+  yMm: number;
+  sizeMm: number;
+  drillMm: number;
+  layers: string[];
+  netName?: string;
+}
+
+export interface Pcb3dZone {
+  id: string;
+  layer: string;
+  netName: string;
+  pointsMm: Array<[number, number]>;
+}
+
+export interface Pcb3dEmbeddedFile {
+  name: string;
+  type: string;
+  dataRaw: string; // raw |...| block or decoded text/bytes marker
+}
+
+export interface Pcb3dSceneSnapshot {
+  documentPath: string;
+  boardThicknessMm: number;
+  boardOutlineMm: Array<[number, number]>; // closed polygon in mm; derived from Edge.Cuts or fallback bounding box
+  hasExplicitOutline: boolean;
+  footprints: Pcb3dFootprint[];
+  tracks: Pcb3dTrack[];
+  vias: Pcb3dVia[];
+  zones: Pcb3dZone[];
+  boardGraphics: Pcb3dGraphic[];
+  embeddedFiles: Pcb3dEmbeddedFile[];
+  selectedIds: string[];
+  highlightedNetName: string | null;
+  crossProbedIds: string[];
+  gridVisible: boolean;
+  gridStepMm: number;
+}
+
+export interface PcbFootprintTransformOp {
+  id: string;
+  xMm?: number;
+  yMm?: number;
+  angleDeg?: number;
+  deltaAngleDeg?: number;
+  flipSide?: boolean;
+}
+
+export interface PcbModelTransformUpdate {
+  footprintId: string;
+  modelIndex: number;
+  offsetMm?: Partial<Vec3>;
+  rotateDeg?: Partial<Vec3>;
+  scale?: Partial<Vec3>;
+}
+
 export interface EngineEventMap {
   ready: { documentPath: string };
   busy: { busy: boolean; label?: string };
@@ -228,6 +365,8 @@ export interface EngineEventMap {
   crossProbe: { targetKind: EditorKind; documentPath?: string; itemIds: string[]; netName?: string };
   outlineChanged: { items: EngineOutlineItem[] };
   markersChanged: { markers: ErcDrcMarker[] };
+  pcb3dSceneChanged: { scene: Pcb3dSceneSnapshot };
+  viewportFocus: { xMm: number; yMm: number; itemIds?: string[] };
 }
 
 export interface EngineAdapter {
@@ -316,6 +455,14 @@ export interface EngineAdapter {
   getProjectLocalState?(): Promise<{ path: string; json: string } | null>;
   getProjectLocalStateSync?(): { path: string; json: string } | null;
   setTransientProjectPaths?(paths: ReadonlyArray<string>): void;
+
+  // Interactive 3D PCB Layout Extensions
+  getPcb3dScene?(): Pcb3dSceneSnapshot | null;
+  moveItems?(moves: Array<{ id: string; xMm: number; yMm: number }>): Promise<void>;
+  transformFootprints?(ops: PcbFootprintTransformOp[]): Promise<void>;
+  alignFootprints?(params: { ids: string[]; mode: PcbAlignMode }): Promise<void>;
+  setModelTransform?(update: PcbModelTransformUpdate): Promise<void>;
+  focusItems?(itemIds: string[]): Promise<void>;
 }
 
 // ============================================================================

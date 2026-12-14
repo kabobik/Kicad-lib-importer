@@ -5,7 +5,17 @@ import { useI18n, useWorkbench } from '../workbench-context';
 
 export const BreadcrumbBar: React.FC = () => {
   const { t } = useI18n();
-  const { activeTab, activeEngine, engineState } = useWorkbench();
+  const {
+    activeTab,
+    activeEngine,
+    engineState,
+    viewportMode = '2d',
+    setViewportMode,
+    pcb3dCameraPreset = 'iso',
+    setPcb3dCameraPreset,
+    pcb3dZoom = 1,
+    pcb3dViewportRef,
+  } = useWorkbench();
   const projects = useWorkspaceStore((s) => s.projects);
 
   const [layerMenuOpen, setLayerMenuOpen] = useState(false);
@@ -56,13 +66,15 @@ export const BreadcrumbBar: React.FC = () => {
   }
 
   const isMetal = activeTab.kind === 'pcb' || activeTab.kind === 'fp';
+  const isPcb = activeTab.kind === 'pcb';
+  const isPcb3d = isPcb && viewportMode === '3d';
   const appearance = engineState.appearance;
   const activeLayerId =
     engineState.status?.activeLayerId || appearance?.activeLayerId || 'F.Cu';
   const layers = appearance?.layers ?? [];
   const activeLayer = layers.find((l) => l.id === activeLayerId) ?? layers[0];
 
-  const zoomPct = Math.round((engineState.status?.zoom ?? 1) * 100);
+  const zoomPct = Math.round((isPcb3d ? pcb3dZoom : (engineState.status?.zoom ?? 1)) * 100);
 
   return (
     <div className="crumb-row">
@@ -76,6 +88,85 @@ export const BreadcrumbBar: React.FC = () => {
       </div>
 
       <div className="crumb-actions">
+        {isPcb && activeEngine && (
+          <div className="viewport-mode-switch" role="group" aria-label={t('stage.viewportMode')}>
+            <button
+              type="button"
+              data-testid="viewport-mode-2d"
+              className={`viewport-mode-btn${!isPcb3d ? ' active' : ''}`}
+              aria-pressed={!isPcb3d}
+              title={t('stage.mode2dTitle')}
+              onClick={() => setViewportMode?.('2d')}
+            >
+              {t('stage.mode2d')}
+            </button>
+            <button
+              type="button"
+              data-testid="viewport-mode-3d"
+              className={`viewport-mode-btn${isPcb3d ? ' active' : ''}`}
+              aria-pressed={isPcb3d}
+              title={t('stage.mode3dTitle')}
+              onClick={() => setViewportMode?.('3d')}
+            >
+              <Icon name="cube" />
+              <span>{t('stage.mode3d')}</span>
+            </button>
+          </div>
+        )}
+
+        {isPcb3d && activeEngine && (
+          <div className="pcb3d-camera-presets" role="group" aria-label={t('pcb3d.cameraPresets')}>
+            <button
+              type="button"
+              data-testid="pcb3d-preset-top"
+              className={`preset-btn${pcb3dCameraPreset === 'top' ? ' active' : ''}`}
+              title={t('pcb3d.presetTop')}
+              onClick={() => {
+                setPcb3dCameraPreset?.('top');
+                pcb3dViewportRef?.current?.setCameraPreset('top');
+              }}
+            >
+              {t('pcb3d.presetTop')}
+            </button>
+            <button
+              type="button"
+              data-testid="pcb3d-preset-bottom"
+              className={`preset-btn${pcb3dCameraPreset === 'bottom' ? ' active' : ''}`}
+              title={t('pcb3d.presetBottom')}
+              onClick={() => {
+                setPcb3dCameraPreset?.('bottom');
+                pcb3dViewportRef?.current?.setCameraPreset('bottom');
+              }}
+            >
+              {t('pcb3d.presetBottom')}
+            </button>
+            <button
+              type="button"
+              data-testid="pcb3d-preset-iso"
+              className={`preset-btn${pcb3dCameraPreset === 'iso' ? ' active' : ''}`}
+              title={t('pcb3d.presetIso')}
+              onClick={() => {
+                setPcb3dCameraPreset?.('iso');
+                pcb3dViewportRef?.current?.setCameraPreset('iso');
+              }}
+            >
+              {t('pcb3d.presetIso')}
+            </button>
+            <button
+              type="button"
+              data-testid="pcb3d-preset-fit"
+              className={`preset-btn${pcb3dCameraPreset === 'fit' ? ' active' : ''}`}
+              title={t('pcb3d.presetFit')}
+              onClick={() => {
+                setPcb3dCameraPreset?.('fit');
+                pcb3dViewportRef?.current?.zoomFit();
+              }}
+            >
+              {t('pcb3d.presetFit')}
+            </button>
+          </div>
+        )}
+
         {isMetal && activeEngine && layers.length > 0 && (
           <button
             ref={layerBtnRef}
@@ -106,7 +197,13 @@ export const BreadcrumbBar: React.FC = () => {
               className="icon-button"
               title={t('stage.zoomOut')}
               aria-label={t('commands.zoomOut')}
-              onClick={() => activeEngine.zoomBy(0.8)}
+              onClick={() => {
+                if (isPcb3d) {
+                  pcb3dViewportRef?.current?.zoomBy(0.8);
+                } else {
+                  activeEngine.zoomBy(0.8);
+                }
+              }}
             >
               <Icon name="minus" />
             </button>
@@ -116,7 +213,13 @@ export const BreadcrumbBar: React.FC = () => {
               className="icon-button"
               title={t('stage.zoomIn')}
               aria-label={t('commands.zoomIn')}
-              onClick={() => activeEngine.zoomBy(1.25)}
+              onClick={() => {
+                if (isPcb3d) {
+                  pcb3dViewportRef?.current?.zoomBy(1.25);
+                } else {
+                  activeEngine.zoomBy(1.25);
+                }
+              }}
             >
               <Icon name="plus" />
             </button>
@@ -126,7 +229,14 @@ export const BreadcrumbBar: React.FC = () => {
               className="icon-button"
               title={t('stage.zoomFit')}
               aria-label={t('commands.zoomFit')}
-              onClick={() => activeEngine.zoomFit()}
+              onClick={() => {
+                if (isPcb3d) {
+                  setPcb3dCameraPreset?.('fit');
+                  pcb3dViewportRef?.current?.zoomFit();
+                } else {
+                  activeEngine.zoomFit();
+                }
+              }}
             >
               <Icon name="fit" />
             </button>

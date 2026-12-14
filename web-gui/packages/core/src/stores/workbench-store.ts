@@ -181,6 +181,89 @@ function findSheetNodeByFile(
   return undefined;
 }
 
+function flattenSheetTreeNodes(nodes: SheetTreeNode[]): SheetTreeNode[] {
+  const out: SheetTreeNode[] = [];
+  const visit = (list: SheetTreeNode[]) => {
+    for (const n of list) {
+      out.push(n);
+      if (n.children.length > 0) visit(n.children);
+    }
+  };
+  visit(nodes);
+  return out;
+}
+
+function extractTailUuid(pathStr?: string): string | null {
+  if (!pathStr) return null;
+  const trimmed = pathStr.replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const idx = trimmed.lastIndexOf('/');
+  const tail = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  return tail || null;
+}
+
+function resolveCrossProbeTargetIds(
+  targetEngine: EngineAdapter,
+  sourceItemIds: ReadonlyArray<string>,
+  srcIdToRef: ReadonlyMap<string, string>,
+): string[] {
+  const outline = targetEngine.getOutline();
+  if (outline.length === 0) {
+    return [...sourceItemIds];
+  }
+
+  const outlineIdSet = new Set(outline.map((o) => o.id));
+  const refToIds = new Map<string, string[]>();
+  for (const item of outline) {
+    if (!item.ref) continue;
+    const list = refToIds.get(item.ref);
+    if (list) list.push(item.id);
+    else refToIds.set(item.ref, [item.id]);
+  }
+
+  const schUuidToFpIds = new Map<string, string[]>();
+  const pcbScene = targetEngine.getPcb3dScene?.();
+  if (pcbScene) {
+    for (const fp of pcbScene.footprints) {
+      const tail = extractTailUuid(fp.schematicPath);
+      if (!tail) continue;
+      const list = schUuidToFpIds.get(tail);
+      if (list) list.push(fp.id);
+      else schUuidToFpIds.set(tail, [fp.id]);
+    }
+  }
+
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  const addId = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      resolved.push(id);
+    }
+  };
+
+  for (const srcId of sourceItemIds) {
+    if (outlineIdSet.has(srcId)) {
+      addId(srcId);
+      continue;
+    }
+    const uuidMatches = schUuidToFpIds.get(srcId);
+    if (uuidMatches && uuidMatches.length > 0) {
+      for (const m of uuidMatches) addId(m);
+      continue;
+    }
+    const srcRef = srcIdToRef.get(srcId);
+    if (srcRef) {
+      const refMatches = refToIds.get(srcRef);
+      if (refMatches && refMatches.length > 0) {
+        for (const m of refMatches) addId(m);
+      }
+    }
+  }
+
+  return resolved;
+}
+
 function findWorkspaceProvider(
   services: WorkspaceServices | null,
   providerId: string,
@@ -901,9 +984,38 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return;
     }
 
+    // Collect Reference map from source engines in the same project for Ref fallback
+    const srcIdToRef = new Map<string, string>();
+    for (const tab of state.tabs) {
+      if (tab.projectId !== projectId) continue;
+      const adapter = state.engines.get(tab.id);
+      if (!adapter || !adapter.ready || adapter.kind === payload.targetKind) continue;
+      for (const item of adapter.getOutline()) {
+        if (item.ref) srcIdToRef.set(item.id, item.ref);
+      }
+      const pcbScene = adapter.getPcb3dScene?.();
+      if (pcbScene) {
+        for (const fp of pcbScene.footprints) {
+          const tail = extractTailUuid(fp.schematicPath);
+          if (tail && fp.ref && !srcIdToRef.has(tail)) {
+            srcIdToRef.set(tail, fp.ref);
+          }
+        }
+      }
+    }
+
     let targetDoc = payload.documentPath
       ? project.documents.find((d) => d.path === payload.documentPath)
       : undefined;
+
+    if (!targetDoc) {
+      const openTab = state.tabs.find(
+        (t) => t.projectId === projectId && t.kind === payload.targetKind,
+      );
+      if (openTab) {
+        targetDoc = project.documents.find((d) => d.id === openTab.id) ?? openTab;
+      }
+    }
 
     if (!targetDoc) {
       targetDoc =
@@ -925,7 +1037,46 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
 
     if (payload.itemIds.length > 0) {
-      await targetEngine.select(payload.itemIds);
+      let resolvedIds = resolveCrossProbeTargetIds(targetEngine, payload.itemIds, srcIdToRef);
+
+      // For multi-sheet schematics, search subsheets if current sheet had no matches
+      if (resolvedIds.length === 0 && payload.targetKind === 'sch') {
+        const tree = flattenSheetTreeNodes(await targetEngine.getSheetTree());
+        if (tree.length > 1) {
+          const currentTab = get().tabs.find((t) => t.id === get().activeTabId);
+          const origInstance = currentTab?.instancePath ?? tree[0]?.instancePath;
+          let found = false;
+          for (const node of tree) {
+            try {
+              await targetEngine.enterSheet(node.instancePath);
+              const candidate = resolveCrossProbeTargetIds(
+                targetEngine,
+                payload.itemIds,
+                srcIdToRef,
+              );
+              if (candidate.length > 0) {
+                resolvedIds = candidate;
+                found = true;
+                break;
+              }
+            } catch {
+              // ignore unavailable subsheet
+            }
+          }
+          if (!found && origInstance) {
+            try {
+              await targetEngine.enterSheet(origInstance);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      if (resolvedIds.length > 0) {
+        await targetEngine.select(resolvedIds);
+        await targetEngine.focusItems?.(resolvedIds);
+      }
     }
     if (payload.netName) {
       await targetEngine.highlightNet(payload.netName);

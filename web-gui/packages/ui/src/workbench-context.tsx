@@ -18,11 +18,18 @@ import type {
   ErcDrcMarker,
   HostConfig,
   KiCadLibraryPayload,
+  Pcb3dSceneSnapshot,
   ProjectSnapshot,
   PropertyContext,
   PropertyTargetKind,
   SheetTreeNode,
+  ViewportMode,
 } from '@kicad-web-gui/protocol';
+import type {
+  Pcb3dCameraPreset,
+  Pcb3dToolMode,
+  Pcb3dViewportHandle,
+} from './pcb3d';
 import {
   CommandRegistry,
   computeFloatingPanelFrame,
@@ -86,6 +93,21 @@ export interface WorkbenchContextValue {
   openSnapshotWithChoice: (snapshot: ProjectSnapshot) => Promise<void>;
   requestCloseTab: (tabId: string) => void;
   requestCloseProject: (projectId: string) => void;
+  viewportMode?: ViewportMode;
+  setViewportMode?: (mode: ViewportMode) => void;
+  pcb3dToolMode?: Pcb3dToolMode;
+  setPcb3dToolMode?: (mode: Pcb3dToolMode) => void;
+  snapToGrid?: boolean;
+  setSnapToGrid?: React.Dispatch<React.SetStateAction<boolean>>;
+  snapToPads?: boolean;
+  setSnapToPads?: React.Dispatch<React.SetStateAction<boolean>>;
+  pcb3dCameraPreset?: Pcb3dCameraPreset;
+  setPcb3dCameraPreset?: (preset: Pcb3dCameraPreset) => void;
+  pcb3dZoom?: number;
+  setPcb3dZoom?: (zoom: number) => void;
+  pcb3dViewportRef?: React.MutableRefObject<Pcb3dViewportHandle | null>;
+  pcb3dHoverCoords?: { x: number; y: number } | null;
+  setPcb3dHoverCoords?: (coords: { x: number; y: number } | null) => void;
 }
 
 export interface ActiveEngineSnapshot {
@@ -103,6 +125,8 @@ export interface ActiveEngineSnapshot {
   canUndo: boolean;
   canRedo: boolean;
   dirty: boolean;
+  pcb3dScene?: Pcb3dSceneSnapshot | null;
+  lastViewportFocus?: { xMm: number; yMm: number; itemIds?: string[]; seq: number } | null;
 }
 
 const EMPTY_ENGINE_SNAPSHOT: ActiveEngineSnapshot = {
@@ -120,6 +144,8 @@ const EMPTY_ENGINE_SNAPSHOT: ActiveEngineSnapshot = {
   canUndo: false,
   canRedo: false,
   dirty: false,
+  pcb3dScene: null,
+  lastViewportFocus: null,
 };
 
 export const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
@@ -193,51 +219,77 @@ export function useActiveEngineTracker(
   refresh: (targetOverride?: PropertyTargetKind) => Promise<void>;
 } {
   const [snapshot, setSnapshot] = useState<ActiveEngineSnapshot>(EMPTY_ENGINE_SNAPSHOT);
+  const activeEngineRef = useRef<EngineAdapter | null>(engine);
+  activeEngineRef.current = engine;
+  const loadSeqRef = useRef(0);
+  const propVersionRef = useRef(0);
+  const appearanceVersionRef = useRef(0);
+  const hierarchyVersionRef = useRef(0);
+  const sheetVersionRef = useRef(0);
 
   const loadAll = useCallback(
     async (adapter: EngineAdapter, targetOverride?: PropertyTargetKind) => {
+      const seq = ++loadSeqRef.current;
+      const propVerBefore = propVersionRef.current;
+      const appearanceVerBefore = appearanceVersionRef.current;
+      const hierarchyVerBefore = hierarchyVersionRef.current;
+      const sheetVerBefore = sheetVersionRef.current;
       try {
         const [sheetTree, propertyContext, appearance] = await Promise.all([
           adapter.getSheetTree().catch(() => [] as SheetTreeNode[]),
           adapter.getProperties(targetOverride ?? preferredTarget).catch(() => null),
           adapter.getAppearance().catch(() => null),
         ]);
+        if (activeEngineRef.current !== adapter || loadSeqRef.current !== seq) {
+          return;
+        }
         const outline = adapter.getOutline();
         const status = adapter.getStatus();
+        const pcb3dScene = adapter.getPcb3dScene?.() ?? null;
+        const keepNewerProps = propVersionRef.current !== propVerBefore;
+        const keepNewerAppearance = appearanceVersionRef.current !== appearanceVerBefore;
+        const keepNewerHierarchy = hierarchyVersionRef.current !== hierarchyVerBefore;
+        const keepNewerSheet = sheetVersionRef.current !== sheetVerBefore;
+
         setSnapshot((prev) => {
+          const nextSheetTree = keepNewerHierarchy ? prev.sheetTree : sheetTree;
           const matchedPrevNode = prev.activeInstancePath
-            ? findSheetNodeByInstancePath(sheetTree, prev.activeInstancePath)
+            ? findSheetNodeByInstancePath(nextSheetTree, prev.activeInstancePath)
             : undefined;
           const matchedByFile =
             !matchedPrevNode && prev.activeFile
-              ? findSheetNodeByFile(sheetTree, prev.activeFile)
+              ? findSheetNodeByFile(nextSheetTree, prev.activeFile)
               : undefined;
-          const resolvedInstancePath =
-            matchedPrevNode?.instancePath ??
-            matchedByFile?.instancePath ??
-            (sheetTree.length > 0 ? sheetTree[0].instancePath : prev.activeInstancePath || '/');
-          const resolvedFile =
-            prev.activeFile ||
-            matchedPrevNode?.file ||
-            matchedByFile?.file ||
-            sheetTree[0]?.file ||
-            '';
+          const resolvedInstancePath = keepNewerSheet
+            ? prev.activeInstancePath
+            : (matchedPrevNode?.instancePath ??
+              matchedByFile?.instancePath ??
+              (nextSheetTree.length > 0 ? nextSheetTree[0].instancePath : prev.activeInstancePath || '/'));
+          const resolvedFile = keepNewerSheet
+            ? prev.activeFile
+            : (prev.activeFile ||
+              matchedPrevNode?.file ||
+              matchedByFile?.file ||
+              nextSheetTree[0]?.file ||
+              '');
 
           return {
             ready: adapter.ready,
             busy: false,
             status,
             outline,
-            sheetTree,
+            sheetTree: nextSheetTree,
             activeInstancePath: resolvedInstancePath,
             activeFile: resolvedFile,
             selectedIds: outline.filter((i) => i.selected).map((i) => i.id),
-            propertyContext,
-            appearance,
+            propertyContext: keepNewerProps ? prev.propertyContext : propertyContext,
+            appearance: keepNewerAppearance ? prev.appearance : appearance,
             markers: adapter.getMarkers(),
             canUndo: adapter.canUndo(),
             canRedo: adapter.canRedo(),
             dirty: adapter.isDirty(),
+            pcb3dScene,
+            lastViewportFocus: prev.lastViewportFocus ?? null,
           };
         });
       } catch {
@@ -248,18 +300,18 @@ export function useActiveEngineTracker(
   );
 
   useEffect(() => {
+    propVersionRef.current += 1;
+    appearanceVersionRef.current += 1;
+    hierarchyVersionRef.current += 1;
+    sheetVersionRef.current += 1;
+
     if (!engine) {
+      loadSeqRef.current += 1;
       setSnapshot(EMPTY_ENGINE_SNAPSHOT);
       return;
     }
 
     let cancelled = false;
-
-    if (engine.ready) {
-      void loadAll(engine);
-    } else {
-      setSnapshot({ ...EMPTY_ENGINE_SNAPSHOT, busy: true });
-    }
 
     const unsubs: Array<() => void> = [];
 
@@ -278,32 +330,61 @@ export function useActiveEngineTracker(
     unsubs.push(
       engine.on('sheetChanged', ({ instancePath, file }) => {
         if (cancelled) return;
+        sheetVersionRef.current += 1;
         setSnapshot((prev) => ({ ...prev, activeInstancePath: instancePath, activeFile: file }));
       }),
     );
     unsubs.push(
       engine.on('hierarchyChanged', ({ roots }) => {
-        if (!cancelled) setSnapshot((prev) => ({ ...prev, sheetTree: roots }));
+        if (cancelled) return;
+        hierarchyVersionRef.current += 1;
+        setSnapshot((prev) => ({ ...prev, sheetTree: roots }));
       }),
     );
     unsubs.push(
       engine.on('selectionChanged', ({ ids }) => {
-        if (!cancelled) setSnapshot((prev) => ({ ...prev, selectedIds: ids }));
+        if (!cancelled) {
+          setSnapshot((prev) => ({
+            ...prev,
+            selectedIds: ids,
+            pcb3dScene: prev.pcb3dScene
+              ? { ...prev.pcb3dScene, selectedIds: ids }
+              : (engine.getPcb3dScene?.() ?? null),
+          }));
+        }
       }),
     );
     unsubs.push(
       engine.on('propertiesChanged', ({ context }) => {
-        if (!cancelled) setSnapshot((prev) => ({ ...prev, propertyContext: context }));
+        if (!cancelled) {
+          propVersionRef.current += 1;
+          setSnapshot((prev) => ({ ...prev, propertyContext: context }));
+        }
       }),
     );
     unsubs.push(
       engine.on('appearanceChanged', ({ state }) => {
-        if (!cancelled) setSnapshot((prev) => ({ ...prev, appearance: state }));
+        if (!cancelled) {
+          appearanceVersionRef.current += 1;
+          setSnapshot((prev) => ({ ...prev, appearance: state }));
+        }
       }),
     );
     unsubs.push(
       engine.on('statusChanged', (status) => {
-        if (!cancelled) setSnapshot((prev) => ({ ...prev, status }));
+        if (!cancelled) {
+          setSnapshot((prev) => ({
+            ...prev,
+            status,
+            pcb3dScene: prev.pcb3dScene
+              ? {
+                  ...prev.pcb3dScene,
+                  gridVisible: status.gridVisible,
+                  gridStepMm: status.gridStepMm,
+                }
+              : prev.pcb3dScene,
+          }));
+        }
       }),
     );
     unsubs.push(
@@ -339,6 +420,30 @@ export function useActiveEngineTracker(
         if (!cancelled) setSnapshot((prev) => ({ ...prev, canUndo, canRedo }));
       }),
     );
+    unsubs.push(
+      engine.on('pcb3dSceneChanged', ({ scene }) => {
+        if (!cancelled) setSnapshot((prev) => ({ ...prev, pcb3dScene: scene }));
+      }),
+    );
+    unsubs.push(
+      engine.on('viewportFocus', (payload) => {
+        if (!cancelled) {
+          setSnapshot((prev) => ({
+            ...prev,
+            lastViewportFocus: {
+              ...payload,
+              seq: (prev.lastViewportFocus?.seq ?? 0) + 1,
+            },
+          }));
+        }
+      }),
+    );
+
+    if (engine.ready) {
+      void loadAll(engine);
+    } else {
+      setSnapshot({ ...EMPTY_ENGINE_SNAPSHOT, busy: true });
+    }
 
     return () => {
       cancelled = true;

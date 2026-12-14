@@ -12,6 +12,10 @@ import type {
   KiCadLibraryPayload,
   NetAppearance,
   NetItem,
+  Pcb3dSceneSnapshot,
+  PcbAlignMode,
+  PcbFootprintTransformOp,
+  PcbModelTransformUpdate,
   PropertyContext,
   PropertyField,
   PropertyTargetKind,
@@ -321,6 +325,8 @@ export class WasmEngineAdapter implements EngineAdapter {
       case 'toolChanged':
       case 'historyChanged':
       case 'crossProbe':
+      case 'pcb3dSceneChanged':
+      case 'viewportFocus':
         this.emit(eventName, payload as EngineEventMap[typeof eventName]);
         break;
       case 'dirtyChanged': {
@@ -445,12 +451,20 @@ export class WasmEngineAdapter implements EngineAdapter {
         canRedo: this.bridge.canRedo(),
       });
       this.emit('dirtyChanged', { dirty: this.bridge.isDirty() });
+      this.emitPcb3dSceneIfPcb();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.emit('fatalError', { message });
       throw err;
     } finally {
       this.emit('busy', { busy: false });
+    }
+  }
+
+  private emitPcb3dSceneIfPcb(): void {
+    const scene = this.getPcb3dScene();
+    if (scene) {
+      this.emit('pcb3dSceneChanged', { scene });
     }
   }
 
@@ -539,6 +553,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     }
     this.refreshCaches();
     this.emit('outlineChanged', { items: this.cachedOutline });
+    this.emitPcb3dSceneIfPcb();
   }
 
   async select(ids: string[]): Promise<void> {
@@ -547,6 +562,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('selectionChanged', { ids });
     this.emit('propertiesChanged', { context: await this.getProperties('selection') });
     this.emit('outlineChanged', { items: this.cachedOutline });
+    this.emitPcb3dSceneIfPcb();
   }
 
   getOutline(): EngineOutlineItem[] {
@@ -578,6 +594,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('outlineChanged', { items: this.cachedOutline });
     this.emit('dirtyChanged', { dirty: bridge.isDirty() });
     this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    this.emitPcb3dSceneIfPcb();
   }
 
   async getToolParams(): Promise<PropertyField[]> {
@@ -670,6 +687,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.refreshCaches();
     this.emit('dirtyChanged', { dirty: bridge.isDirty() });
     this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    this.emitPcb3dSceneIfPcb();
   }
 
   screenToWorldMm(viewportX: number, viewportY: number): { x: number; y: number } | null {
@@ -746,6 +764,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.bridge.setGrid(visible, stepMm);
     this.refreshCaches();
     this.emit('statusChanged', this.cachedStatus);
+    this.emitPcb3dSceneIfPcb();
     const nextStepMm =
       typeof stepMm === 'number' && Number.isFinite(stepMm) && stepMm > 0
         ? stepMm
@@ -804,6 +823,7 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async highlightNet(netName: string | null): Promise<void> {
     this.requireBridge().highlightNet(netName);
+    this.emitPcb3dSceneIfPcb();
   }
 
   async crossProbeToCounterpart(itemIds: string[], netName?: string): Promise<void> {
@@ -871,6 +891,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('outlineChanged', { items: this.cachedOutline });
     this.emit('dirtyChanged', { dirty: bridge.isDirty() });
     this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    this.emitPcb3dSceneIfPcb();
   }
 
   async redo(): Promise<void> {
@@ -880,6 +901,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('outlineChanged', { items: this.cachedOutline });
     this.emit('dirtyChanged', { dirty: bridge.isDirty() });
     this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+    this.emitPcb3dSceneIfPcb();
   }
 
   async save(): Promise<FileDelta[]> {
@@ -935,5 +957,76 @@ export class WasmEngineAdapter implements EngineAdapter {
 
   async getProjectLocalState(): Promise<{ path: string; json: string } | null> {
     return this.getProjectLocalStateSync();
+  }
+
+  getPcb3dScene(): Pcb3dSceneSnapshot | null {
+    if (this._kind !== 'pcb' || this.disposed || !this.bridge) return null;
+    if (typeof this.bridge.getPcb3dSceneJson !== 'function') return null;
+    const raw = this.bridge.getPcb3dSceneJson();
+    if (!raw) return null;
+    return parseJson<Pcb3dSceneSnapshot | null>(raw, null);
+  }
+
+  async moveItems(moves: Array<{ id: string; xMm: number; yMm: number }>): Promise<void> {
+    const bridge = this.requireBridge();
+    if (typeof bridge.moveItemsJson !== 'function') return;
+    if (bridge.moveItemsJson(JSON.stringify(moves))) {
+      this.refreshCaches();
+      this.emit('outlineChanged', { items: this.cachedOutline });
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+      const scene = this.getPcb3dScene();
+      if (scene) this.emit('pcb3dSceneChanged', { scene });
+    }
+  }
+
+  async transformFootprints(ops: PcbFootprintTransformOp[]): Promise<void> {
+    const bridge = this.requireBridge();
+    if (typeof bridge.transformFootprintsJson !== 'function') return;
+    if (bridge.transformFootprintsJson(JSON.stringify(ops))) {
+      this.refreshCaches();
+      this.emit('outlineChanged', { items: this.cachedOutline });
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+      const scene = this.getPcb3dScene();
+      if (scene) this.emit('pcb3dSceneChanged', { scene });
+    }
+  }
+
+  async alignFootprints(params: { ids: string[]; mode: PcbAlignMode }): Promise<void> {
+    const bridge = this.requireBridge();
+    if (typeof bridge.alignFootprintsJson !== 'function') return;
+    if (bridge.alignFootprintsJson(JSON.stringify(params))) {
+      this.refreshCaches();
+      this.emit('outlineChanged', { items: this.cachedOutline });
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+      const scene = this.getPcb3dScene();
+      if (scene) this.emit('pcb3dSceneChanged', { scene });
+    }
+  }
+
+  async setModelTransform(update: PcbModelTransformUpdate): Promise<void> {
+    const bridge = this.requireBridge();
+    if (typeof bridge.setModelTransformJson !== 'function') return;
+    if (bridge.setModelTransformJson(JSON.stringify(update))) {
+      this.refreshCaches();
+      this.emit('dirtyChanged', { dirty: bridge.isDirty() });
+      this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
+      const scene = this.getPcb3dScene();
+      if (scene) this.emit('pcb3dSceneChanged', { scene });
+    }
+  }
+
+  async focusItems(itemIds: string[]): Promise<void> {
+    if (itemIds.length === 0) return;
+    const scene = this.getPcb3dScene();
+    if (!scene) return;
+    const idSet = new Set(itemIds);
+    const fps = scene.footprints.filter((fp) => idSet.has(fp.id));
+    if (fps.length === 0) return;
+    const xMm = fps.reduce((acc, fp) => acc + fp.xMm, 0) / fps.length;
+    const yMm = fps.reduce((acc, fp) => acc + fp.yMm, 0) / fps.length;
+    this.emit('viewportFocus', { xMm, yMm, itemIds: fps.map((fp) => fp.id) });
   }
 }

@@ -790,6 +790,35 @@ std::string KiCadBridgeV1::SaveModifiedPathsJson()
     return modified.dump();
 }
 
+std::string KiCadBridgeV1::GetPcb3dSceneJson() const
+{
+    return "null";
+}
+
+bool KiCadBridgeV1::MoveItemsJson( const std::string& aMovesJson )
+{
+    (void) aMovesJson;
+    return false;
+}
+
+bool KiCadBridgeV1::TransformFootprintsJson( const std::string& aOpsJson )
+{
+    (void) aOpsJson;
+    return false;
+}
+
+bool KiCadBridgeV1::AlignFootprintsJson( const std::string& aParamsJson )
+{
+    (void) aParamsJson;
+    return false;
+}
+
+bool KiCadBridgeV1::SetModelTransformJson( const std::string& aUpdateJson )
+{
+    (void) aUpdateJson;
+    return false;
+}
+
 } // namespace kicad_web
 
 #ifdef __EMSCRIPTEN__
@@ -849,6 +878,11 @@ EMSCRIPTEN_BINDINGS( kicad_web_bridge_v1 )
         .function( "canRedo", &KiCadBridgeV1::CanRedo )
         .function( "undo", &KiCadBridgeV1::Undo )
         .function( "redo", &KiCadBridgeV1::Redo )
-        .function( "saveModifiedPathsJson", &KiCadBridgeV1::SaveModifiedPathsJson );
+        .function( "saveModifiedPathsJson", &KiCadBridgeV1::SaveModifiedPathsJson )
+        .function( "getPcb3dSceneJson", &KiCadBridgeV1::GetPcb3dSceneJson )
+        .function( "moveItemsJson", &KiCadBridgeV1::MoveItemsJson )
+        .function( "transformFootprintsJson", &KiCadBridgeV1::TransformFootprintsJson )
+        .function( "alignFootprintsJson", &KiCadBridgeV1::AlignFootprintsJson )
+        .function( "setModelTransformJson", &KiCadBridgeV1::SetModelTransformJson );
 }
 #endif

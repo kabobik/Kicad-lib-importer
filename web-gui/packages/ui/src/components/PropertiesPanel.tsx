@@ -47,6 +47,7 @@ export const PropertiesPanel: React.FC = () => {
     if (group.id === 'properties') return t('properties.groupProperties');
     if (group.id === 'userFields') return t('properties.groupUserFields');
     if (group.id === 'position') return t('properties.groupPosition');
+    if (group.id === 'model3d') return t('properties.groupModel3d');
     if (group.id === 'attributes') return t('properties.groupAttributes');
     if (group.id === 'document') return t('properties.document');
     if (group.id === 'tool') return t('properties.tool');
@@ -61,6 +62,23 @@ export const PropertiesPanel: React.FC = () => {
     if (field.id === 'x') return t('properties.x');
     if (field.id === 'y') return t('properties.y');
     if (field.id === 'angle') return t('properties.angle');
+    if (field.id === 'layer') return t('properties.layer');
+    if (field.id === 'side') return t('properties.side');
+    if (field.id === 'flip') return t('properties.flip');
+    if (field.id === 'width') return t('properties.width');
+    if (field.id === 'dnp') return t('properties.dnp');
+    if (field.id === 'excludeFromBom') return t('properties.excludeFromBom');
+    if (field.id === 'boardThicknessMm') return t('properties.boardThickness');
+    if (field.id === 'modelPath') return t('properties.modelPath');
+    if (field.id === 'modelOffsetX') return t('properties.modelOffsetX');
+    if (field.id === 'modelOffsetY') return t('properties.modelOffsetY');
+    if (field.id === 'modelOffsetZ') return t('properties.modelOffsetZ');
+    if (field.id === 'modelRotateX') return t('properties.modelRotateX');
+    if (field.id === 'modelRotateY') return t('properties.modelRotateY');
+    if (field.id === 'modelRotateZ') return t('properties.modelRotateZ');
+    if (field.id === 'modelScaleX') return t('properties.modelScaleX');
+    if (field.id === 'modelScaleY') return t('properties.modelScaleY');
+    if (field.id === 'modelScaleZ') return t('properties.modelScaleZ');
     return field.label;
   };
 
@@ -70,7 +88,11 @@ export const PropertiesPanel: React.FC = () => {
     await refreshEngineSnapshot(ctx.target);
   };
 
-  const renderTextOrNumberField = (field: PropertyField, compact = false) => {
+  const renderTextOrNumberField = (
+    field: PropertyField,
+    compact = false,
+    shortLabel?: string,
+  ) => {
     const key = `${ctx?.target ?? 'sel'}:${field.id}`;
     const strVal =
       drafts[key] !== undefined
@@ -80,10 +102,32 @@ export const PropertiesPanel: React.FC = () => {
           : String(field.value ?? '');
     const isNumeric = field.kind === 'number' || field.kind === 'unit';
     const label = fieldLabel(field);
+    const visibleLabel = shortLabel ?? label;
+
+    const commitRaw = (raw: string) => {
+      if (field.mixed && raw === '') return;
+      if (isNumeric) {
+        const num = Number(raw);
+        if (!Number.isFinite(num) || raw.trim() === '') {
+          setDrafts((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          return;
+        }
+        if (num !== field.value || field.mixed) {
+          void commitField(field, num);
+        }
+      } else if (raw !== String(field.value ?? '') || field.mixed) {
+        void commitField(field, raw);
+      }
+    };
 
     const inputEl = (
       <input
         className="prop-input"
+        data-prop-field={field.id}
         type={isNumeric ? 'number' : 'text'}
         step={isNumeric ? (field.step ?? 'any') : undefined}
         min={isNumeric ? field.min : undefined}
@@ -96,29 +140,15 @@ export const PropertiesPanel: React.FC = () => {
           const val = e.target.value;
           setDrafts((prev) => ({ ...prev, [key]: val }));
         }}
-        onBlur={(e) => {
-          const raw = e.target.value;
-          if (field.mixed && raw === '') return;
-          if (isNumeric) {
-            const num = Number(raw);
-            if (!Number.isFinite(num) || raw.trim() === '') {
-              setDrafts((prev) => {
-                const next = { ...prev };
-                delete next[key];
-                return next;
-              });
-              return;
-            }
-            if (num !== field.value || field.mixed) {
-              void commitField(field, num);
-            }
-          } else if (raw !== String(field.value ?? '') || field.mixed) {
-            void commitField(field, raw);
-          }
-        }}
+        onBlur={(e) => commitRaw(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
-            e.currentTarget.blur();
+            e.preventDefault();
+            if (typeof document !== 'undefined' && document.activeElement === e.currentTarget) {
+              e.currentTarget.blur();
+            } else {
+              commitRaw(e.currentTarget.value);
+            }
           }
         }}
       />
@@ -127,11 +157,12 @@ export const PropertiesPanel: React.FC = () => {
     if (field.kind === 'footprint') {
       return (
         <label key={field.id} className="prop-label">
-          <span>{label}</span>
+          <span>{visibleLabel}</span>
           <div className="prop-footprint-box">
             <Icon name="fp" />
             <input
               type="text"
+              data-prop-field={field.id}
               readOnly={field.readonly}
               placeholder={field.mixed ? t('properties.mixedValues') : undefined}
               aria-label={label}
@@ -140,15 +171,16 @@ export const PropertiesPanel: React.FC = () => {
                 const val = e.target.value;
                 setDrafts((prev) => ({ ...prev, [key]: val }));
               }}
-              onBlur={(e) => {
-                const raw = e.target.value;
-                if (field.mixed && raw === '') return;
-                if (raw !== String(field.value ?? '') || field.mixed) {
-                  void commitField(field, raw);
-                }
-              }}
+              onBlur={(e) => commitRaw(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (typeof document !== 'undefined' && document.activeElement === e.currentTarget) {
+                    e.currentTarget.blur();
+                  } else {
+                    commitRaw(e.currentTarget.value);
+                  }
+                }
               }}
             />
             <button
@@ -169,7 +201,7 @@ export const PropertiesPanel: React.FC = () => {
       if (compact) {
         return (
           <label key={field.id}>
-            <span>{label}</span>
+            <span>{visibleLabel}</span>
             <span className="field">
               {inputEl}
               <em>{field.unit}</em>
@@ -179,7 +211,7 @@ export const PropertiesPanel: React.FC = () => {
       }
       return (
         <label key={field.id} className="prop-label">
-          <span>{label}</span>
+          <span>{visibleLabel}</span>
           <span className="field">
             {inputEl}
             <em>{field.unit}</em>
@@ -189,8 +221,8 @@ export const PropertiesPanel: React.FC = () => {
     }
 
     return (
-      <label key={field.id} className="prop-label">
-        <span>{label}</span>
+      <label key={field.id} className={compact ? undefined : 'prop-label'}>
+        <span>{visibleLabel}</span>
         {inputEl}
       </label>
     );
@@ -202,6 +234,7 @@ export const PropertiesPanel: React.FC = () => {
         <label key={field.id} className="prop-checkbox">
           <input
             type="checkbox"
+            data-prop-field={field.id}
             checked={Boolean(field.value)}
             ref={(el) => {
               if (el) el.indeterminate = Boolean(field.mixed);
@@ -224,6 +257,7 @@ export const PropertiesPanel: React.FC = () => {
           <span>{fieldLabel(field)}</span>
           <select
             className="prop-input"
+            data-prop-field={field.id}
             value={field.mixed ? '__mixed__' : String(field.value ?? '')}
             disabled={field.readonly}
             onChange={(e) => {
@@ -254,6 +288,7 @@ export const PropertiesPanel: React.FC = () => {
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <input
               type="color"
+              data-prop-field={field.id}
               className="net-color-input"
               value={String(field.value || '#81e1bf')}
               disabled={field.readonly}
@@ -270,6 +305,7 @@ export const PropertiesPanel: React.FC = () => {
         <button
           key={field.id}
           type="button"
+          data-prop-field={field.id}
           className="prop-action-btn"
           onClick={() => {
             if (activeEngine) {
@@ -292,7 +328,7 @@ export const PropertiesPanel: React.FC = () => {
       const rest = group.fields.filter((f) => f.id !== 'x' && f.id !== 'y');
 
       return (
-        <section key={group.id} className="prop-section">
+        <section key={group.id} className="prop-section" data-prop-group={group.id}>
           <h3 className="prop-heading">{groupHeading(group)}</h3>
           {xField && yField && (
             <div className="prop-pair">
@@ -307,8 +343,67 @@ export const PropertiesPanel: React.FC = () => {
       );
     }
 
+    if (group.id === 'model3d') {
+      const pathField = group.fields.find((f) => f.id === 'modelPath');
+      const offsetFields = ['modelOffsetX', 'modelOffsetY', 'modelOffsetZ']
+        .map((id) => group.fields.find((f) => f.id === id))
+        .filter((f): f is PropertyField => Boolean(f));
+      const rotateFields = ['modelRotateX', 'modelRotateY', 'modelRotateZ']
+        .map((id) => group.fields.find((f) => f.id === id))
+        .filter((f): f is PropertyField => Boolean(f));
+      const scaleFields = ['modelScaleX', 'modelScaleY', 'modelScaleZ']
+        .map((id) => group.fields.find((f) => f.id === id))
+        .filter((f): f is PropertyField => Boolean(f));
+      const handledIds = new Set([
+        'modelPath',
+        'modelOffsetX',
+        'modelOffsetY',
+        'modelOffsetZ',
+        'modelRotateX',
+        'modelRotateY',
+        'modelRotateZ',
+        'modelScaleX',
+        'modelScaleY',
+        'modelScaleZ',
+      ]);
+      const rest = group.fields.filter((f) => !handledIds.has(f.id));
+      const axisAxisShort = (id: string) => (id.endsWith('X') ? 'X' : id.endsWith('Y') ? 'Y' : 'Z');
+
+      return (
+        <section key={group.id} className="prop-section" data-prop-group={group.id}>
+          <h3 className="prop-heading">{groupHeading(group)}</h3>
+          {pathField && renderField(pathField)}
+          {offsetFields.length > 0 && (
+            <React.Fragment>
+              <div className="prop-subhead">{t('properties.modelOffsetGroup')}</div>
+              <div className="prop-triple">
+                {offsetFields.map((f) => renderTextOrNumberField(f, true, axisAxisShort(f.id)))}
+              </div>
+            </React.Fragment>
+          )}
+          {rotateFields.length > 0 && (
+            <React.Fragment>
+              <div className="prop-subhead">{t('properties.modelRotateGroup')}</div>
+              <div className="prop-triple">
+                {rotateFields.map((f) => renderTextOrNumberField(f, true, axisAxisShort(f.id)))}
+              </div>
+            </React.Fragment>
+          )}
+          {scaleFields.length > 0 && (
+            <React.Fragment>
+              <div className="prop-subhead">{t('properties.modelScaleGroup')}</div>
+              <div className="prop-triple">
+                {scaleFields.map((f) => renderTextOrNumberField(f, true, axisAxisShort(f.id)))}
+              </div>
+            </React.Fragment>
+          )}
+          {rest.map((f) => renderField(f))}
+        </section>
+      );
+    }
+
     return (
-      <section key={group.id} className="prop-section">
+      <section key={group.id} className="prop-section" data-prop-group={group.id}>
         <h3 className="prop-heading">{groupHeading(group)}</h3>
         {group.fields.map((f) => renderField(f))}
       </section>

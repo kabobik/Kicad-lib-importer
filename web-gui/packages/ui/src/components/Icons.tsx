@@ -40,7 +40,15 @@ export type IconName =
   | 'angle'
   | 'saved'
   | 'place'
-  | 'measure';
+  | 'measure'
+  | 'cube'
+  | 'rotate'
+  | 'flip'
+  | 'align'
+  | 'move3d'
+  | 'scale3d'
+  | 'magnet'
+  | 'crossProbe';
 
 const ICON_PATHS: Record<IconName, string> = {
   brand: 'M4 5v14 M5 14l9-9 M9 10l8 9 M15 5h4 M17 19h3',
@@ -85,6 +93,14 @@ const ICON_PATHS: Record<IconName, string> = {
   angle: 'M4 19h16M4 19L16 5 M12 19q0-4-3-6',
   saved: 'M3 4h14l4 4v12H3z M7 4v6h9V4 M7 20v-6h10v6',
   place: 'M6 6h12v12H6z M3 9h3m-3 6h3m12-6h3m-3 6h3 M9 3v3m6-3v3m-6 12v3m6-3v3',
+  cube: 'M12 3l8 4.5v9L12 21l-8-4.5v-9z M4 7.5l8 4.5 8-4.5 M12 12v9',
+  rotate: 'M4 12a8 8 0 1 0 3-6.2 M4 4v5h5',
+  flip: 'M12 3v18 M8 7H4l4 10H4 M16 7h4l-4 10h4',
+  align: 'M4 4v16 M8 7h10v4H8z M8 14h6v4H8z',
+  move3d: 'M12 3v18 M3 12h18 M9 6l3-3 3 3 M9 18l3 3 3-3 M6 9l-3 3 3 3 M18 9l3 3-3 3',
+  scale3d: 'M4 14v6h6 M20 10V4h-6 M4 20l6-6 M20 4l-6 6',
+  magnet: 'M6 4v7a6 6 0 0 0 12 0V4 M6 8h3 M15 8h3',
+  crossProbe: 'M12 3v4m0 10v4M3 12h4m10 0h4 M12 12a3 3 0 1 0 0 .01',
 };
 
 export interface IconProps {

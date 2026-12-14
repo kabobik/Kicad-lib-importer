@@ -532,7 +532,6 @@
                   fields: [
                     { id: 'file', label: 'File', kind: 'string', value: entryFile, readonly: true },
                     { id: 'selectedCount', label: 'Selected', kind: 'number', value: selectedIds.length, readonly: true },
-                    ...(isBoard ? [{ id: 'view3d', label: '3D Viewer', kind: 'action', value: 'Open 3D Viewer', actionId: 'kicad.show3d' }] : []),
                   ],
                 },
               ],
@@ -1107,10 +1106,6 @@
               getMod()?.kicadTestRunAction?.('common.Interactive.cancel');
             },
             runAction(actionId) {
-              if (actionId === 'kicad.show3d') {
-                getMod()?.kicadShow3DViewer?.();
-                return true;
-              }
               const ok = Boolean(getMod()?.kicadTestRunAction?.(actionId));
               if (ok && actionId === 'common.Control.toggleGrid') {
                 gridVisible = !gridVisible;
@@ -1458,6 +1453,39 @@
               walk('');
               dirty = false;
               return JSON.stringify(changed);
+            },
+            getPcb3dSceneJson() {
+              const m = getMod();
+              if (!isBoard || !m || typeof m.kicadWebGetPcb3dScene !== 'function') return 'null';
+              return m.kicadWebGetPcb3dScene() || 'null';
+            },
+            moveItemsJson(movesJson) {
+              const m = getMod();
+              if (!isBoard || !m || typeof m.kicadWebMoveItems !== 'function') return false;
+              const ok = Boolean(m.kicadWebMoveItems(String(movesJson || '[]')));
+              if (ok) dirty = true;
+              return ok;
+            },
+            transformFootprintsJson(opsJson) {
+              const m = getMod();
+              if (!isBoard || !m || typeof m.kicadWebTransformFootprints !== 'function') return false;
+              const ok = Boolean(m.kicadWebTransformFootprints(String(opsJson || '[]')));
+              if (ok) dirty = true;
+              return ok;
+            },
+            alignFootprintsJson(paramsJson) {
+              const m = getMod();
+              if (!isBoard || !m || typeof m.kicadWebAlignFootprints !== 'function') return false;
+              const ok = Boolean(m.kicadWebAlignFootprints(String(paramsJson || '{}')));
+              if (ok) dirty = true;
+              return ok;
+            },
+            setModelTransformJson(updateJson) {
+              const m = getMod();
+              if (!isBoard || !m || typeof m.kicadWebSetModelTransform !== 'function') return false;
+              const ok = Boolean(m.kicadWebSetModelTransform(String(updateJson || '{}')));
+              if (ok) dirty = true;
+              return ok;
             },
           };
         },

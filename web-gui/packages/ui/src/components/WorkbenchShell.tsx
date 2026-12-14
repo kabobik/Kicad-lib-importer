@@ -4,8 +4,10 @@ import type {
   EngineAdapter,
   HostConfig,
   KiCadLibraryPayload,
+  PcbAlignMode,
   ProjectSnapshot,
   PropertyTargetKind,
+  ViewportMode,
 } from '@kicad-web-gui/protocol';
 import {
   CommandRegistry,
@@ -41,6 +43,11 @@ import {
   type DialogState,
   type WorkbenchContextValue,
 } from '../workbench-context';
+import type {
+  Pcb3dCameraPreset,
+  Pcb3dToolMode,
+  Pcb3dViewportHandle,
+} from '../pcb3d';
 
 export interface WorkbenchShellProps {
   hostConfig?: HostConfig;
@@ -88,6 +95,35 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     path: string;
     name: string;
   } | null>(null);
+  const [viewportModeByTab, setViewportModeByTab] = useState<Record<string, ViewportMode>>({});
+  const [pcb3dToolMode, setPcb3dToolMode] = useState<Pcb3dToolMode>('select-move');
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+  const [snapToPads, setSnapToPads] = useState<boolean>(true);
+  const [pcb3dCameraPreset, setPcb3dCameraPreset] = useState<Pcb3dCameraPreset>('iso');
+  const [pcb3dZoom, setPcb3dZoom] = useState<number>(1);
+  const pcb3dHoverCoordsRef = useRef<{ x: number; y: number } | null>(null);
+  const setPcb3dHoverCoords = useCallback((coords: { x: number; y: number } | null) => {
+    pcb3dHoverCoordsRef.current = coords;
+  }, []);
+  const pcb3dViewportRef = useRef<Pcb3dViewportHandle | null>(null);
+
+  const viewportMode: ViewportMode =
+    activeTab?.kind === 'pcb' ? (viewportModeByTab[activeTab.id] ?? '2d') : '2d';
+
+  const setViewportMode = useCallback(
+    (mode: ViewportMode) => {
+      if (!activeTab || activeTab.kind !== 'pcb') return;
+      setViewportModeByTab((prev) => ({ ...prev, [activeTab.id]: mode }));
+    },
+    [activeTab],
+  );
+
+  const activeTabIdRef = useRef<string | null>(activeTab?.id ?? null);
+  activeTabIdRef.current = activeTab?.id ?? null;
+  const activeTabKindRef = useRef<EditorKind | null>(activeTab?.kind ?? null);
+  activeTabKindRef.current = activeTab?.kind ?? null;
+  const viewportModeRef = useRef<ViewportMode>(viewportMode);
+  viewportModeRef.current = viewportMode;
 
   const closeDialog = useCallback(() => setDialog({ kind: 'none' }), []);
 
@@ -96,6 +132,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     setPendingPlacePart(null);
     setPreferredPropertyTarget(undefined);
     setPreviewFile(null);
+    setPcb3dToolMode('select-move');
+    setPcb3dCameraPreset('iso');
+    pcb3dHoverCoordsRef.current = null;
   }, [activeTab?.id]);
 
   const { snapshot: engineState, refresh: refreshEngineSnapshot } = useActiveEngineTracker(
@@ -429,6 +468,48 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         },
       },
       {
+        id: 'edit.flip',
+        labelKey: 'commands.flip',
+        shortcut: 'F',
+        category: 'Edit',
+        isEnabled: () =>
+          activeTabKindRef.current === 'pcb' &&
+          Boolean(getEngine()?.getOutline().some((i) => i.selected)),
+        run: async () => {
+          await getEngine()?.runAction('flip');
+        },
+      },
+      ...(
+        [
+          ['edit.alignLeft', 'commands.alignLeft', 'left', 2],
+          ['edit.alignRight', 'commands.alignRight', 'right', 2],
+          ['edit.alignTop', 'commands.alignTop', 'top', 2],
+          ['edit.alignBottom', 'commands.alignBottom', 'bottom', 2],
+          ['edit.alignCenterX', 'commands.alignCenterX', 'center-x', 2],
+          ['edit.alignCenterY', 'commands.alignCenterY', 'center-y', 2],
+          ['edit.distributeX', 'commands.distributeX', 'distribute-x', 3],
+          ['edit.distributeY', 'commands.distributeY', 'distribute-y', 3],
+        ] as Array<[string, string, PcbAlignMode, number]>
+      ).map(([id, labelKey, mode, minCount]) => ({
+        id,
+        labelKey,
+        category: 'Edit',
+        isEnabled: () => {
+          if (activeTabKindRef.current !== 'pcb') return false;
+          const eng = getEngine();
+          if (!eng?.alignFootprints) return false;
+          return eng.getOutline().filter((i) => i.selected).length >= minCount;
+        },
+        run: async () => {
+          const eng = getEngine();
+          if (!eng?.alignFootprints) return;
+          const ids = eng.getOutline().filter((i) => i.selected).map((i) => i.id);
+          if (ids.length >= minCount) {
+            await eng.alignFootprints({ ids, mode });
+          }
+        },
+      })),
+      {
         id: 'edit.delete',
         labelKey: 'commands.delete',
         shortcut: 'Del',
@@ -547,7 +628,13 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         shortcut: '+',
         category: 'View',
         isEnabled: () => Boolean(getEngine()),
-        run: () => getEngine()?.zoomBy(1.25),
+        run: () => {
+          if (activeTabKindRef.current === 'pcb' && viewportModeRef.current === '3d') {
+            pcb3dViewportRef.current?.zoomBy(1.25);
+          } else {
+            getEngine()?.zoomBy(1.25);
+          }
+        },
       },
       {
         id: 'view.zoomOut',
@@ -555,7 +642,13 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         shortcut: '−',
         category: 'View',
         isEnabled: () => Boolean(getEngine()),
-        run: () => getEngine()?.zoomBy(0.8),
+        run: () => {
+          if (activeTabKindRef.current === 'pcb' && viewportModeRef.current === '3d') {
+            pcb3dViewportRef.current?.zoomBy(0.8);
+          } else {
+            getEngine()?.zoomBy(0.8);
+          }
+        },
       },
       {
         id: 'view.zoomFit',
@@ -563,7 +656,30 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         shortcut: 'Home',
         category: 'View',
         isEnabled: () => Boolean(getEngine()),
-        run: () => getEngine()?.zoomFit(),
+        run: () => {
+          if (activeTabKindRef.current === 'pcb' && viewportModeRef.current === '3d') {
+            setPcb3dCameraPreset('fit');
+            pcb3dViewportRef.current?.zoomFit();
+          } else {
+            getEngine()?.zoomFit();
+          }
+        },
+      },
+      {
+        id: 'view.toggle3d',
+        labelKey: 'commands.toggle3d',
+        shortcut: 'Alt+3',
+        category: 'View',
+        isEnabled: () => activeTabKindRef.current === 'pcb',
+        isChecked: () => activeTabKindRef.current === 'pcb' && viewportModeRef.current === '3d',
+        run: () => {
+          const tabId = activeTabIdRef.current;
+          if (!tabId || activeTabKindRef.current !== 'pcb') return;
+          setViewportModeByTab((prev) => {
+            const cur = prev[tabId] ?? '2d';
+            return { ...prev, [tabId]: cur === '3d' ? '2d' : '3d' };
+          });
+        },
       },
       {
         id: 'place.symbol',
@@ -724,6 +840,26 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         run: async () => {
           const doc = findRelatedDoc('fp');
           if (doc) await openDocument(doc);
+        },
+      },
+      {
+        id: 'tools.crossProbe',
+        labelKey: 'commands.crossProbe',
+        category: 'Tools',
+        isEnabled: () => {
+          const k = activeTabKindRef.current;
+          return (
+            (k === 'pcb' || k === 'sch') &&
+            Boolean(getEngine()?.getOutline().some((i) => i.selected))
+          );
+        },
+        run: async () => {
+          const eng = getEngine();
+          if (!eng) return;
+          const ids = eng.getOutline().filter((i) => i.selected).map((i) => i.id);
+          if (ids.length > 0) {
+            await eng.crossProbeToCounterpart(ids);
+          }
         },
       },
       {
@@ -890,6 +1026,14 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         return;
       }
 
+      if (e.altKey && !mod && (e.code === 'Digit3' || e.code === 'Numpad3' || e.key === '3')) {
+        if (activeTab?.kind === 'pcb') {
+          e.preventDefault();
+          void commandRegistry.execute('view.toggle3d');
+        }
+        return;
+      }
+
       if (e.altKey) return;
 
       const simpleMap: Record<string, string> = {
@@ -898,6 +1042,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         F1: 'help.shortcuts',
         F8: 'tools.updatePcbFromSch',
         KeyR: 'edit.rotate',
+        KeyF: 'edit.flip',
         KeyG: 'view.toggleGrid',
         Minus: 'view.zoomOut',
         Equal: 'view.zoomIn',
@@ -916,6 +1061,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       if (e.code === 'Escape') {
         e.preventDefault();
         setPendingPlacePart(null);
+        setPcb3dToolMode('select-move');
         void eng.cancelTool();
       } else if (e.code === 'KeyH') {
         e.preventDefault();
@@ -965,6 +1111,21 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       openSnapshotWithChoice,
       requestCloseTab,
       requestCloseProject,
+      viewportMode,
+      setViewportMode,
+      pcb3dToolMode,
+      setPcb3dToolMode,
+      snapToGrid,
+      setSnapToGrid,
+      snapToPads,
+      setSnapToPads,
+      pcb3dCameraPreset,
+      setPcb3dCameraPreset,
+      pcb3dZoom,
+      setPcb3dZoom,
+      pcb3dViewportRef,
+      pcb3dHoverCoords: null,
+      setPcb3dHoverCoords,
     }),
     [
       hostConfig,
@@ -980,6 +1141,14 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       openSnapshotWithChoice,
       requestCloseTab,
       requestCloseProject,
+      viewportMode,
+      setViewportMode,
+      pcb3dToolMode,
+      snapToGrid,
+      snapToPads,
+      pcb3dCameraPreset,
+      pcb3dZoom,
+      setPcb3dHoverCoords,
     ],
   );
 

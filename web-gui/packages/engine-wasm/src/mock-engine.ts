@@ -12,6 +12,10 @@ import type {
   KiCadLibraryPayload,
   NetAppearance,
   NetItem,
+  Pcb3dSceneSnapshot,
+  PcbAlignMode,
+  PcbFootprintTransformOp,
+  PcbModelTransformUpdate,
   PropertyContext,
   PropertyField,
   PropertyGroup,
@@ -47,6 +51,18 @@ import {
   type SceneItem,
   type SceneModel,
 } from './mock-data';
+import {
+  applyFootprintTransformOp,
+  applyModelTransformUpdate,
+  buildPcb3dSceneSnapshot,
+  computeAlignedMoves,
+  extractSchematicUuidFromPath,
+  flipFootprintItem,
+  normalizeAngleDeg,
+  rotateFootprintItem,
+  roundMm,
+  setFootprintAngle,
+} from './pcb3d-ops';
 import { MockViewportRenderer } from './mock-renderer';
 
 export interface MockEngineOptions {
@@ -381,6 +397,7 @@ export class MockEngineAdapter implements EngineAdapter {
       this.emit('statusChanged', this.getStatus());
       this.emit('dirtyChanged', { dirty: false });
       this.emit('historyChanged', { canUndo: false, canRedo: false });
+      this.emitPcb3dSceneIfPcb();
       this.renderer.zoomFit();
       this.renderer.schedulePaint();
     } catch (error) {
@@ -876,6 +893,14 @@ export class MockEngineAdapter implements EngineAdapter {
     this.emitAfterMutation();
   }
 
+  private emitPcb3dSceneIfPcb(): void {
+    if (this._kind !== 'pcb') return;
+    const scene = this.getPcb3dScene();
+    if (scene) {
+      this.emit('pcb3dSceneChanged', { scene });
+    }
+  }
+
   private emitAfterMutation(): void {
     this.emit('outlineChanged', { items: this.getOutline() });
     this.emit('selectionChanged', { ids: [...this.selectedIds] });
@@ -884,6 +909,7 @@ export class MockEngineAdapter implements EngineAdapter {
     });
     this.emit('dirtyChanged', { dirty: this.isDirty() });
     this.emit('historyChanged', { canUndo: this.canUndo(), canRedo: this.canRedo() });
+    this.emitPcb3dSceneIfPcb();
     this.renderer.schedulePaint();
   }
 
@@ -958,6 +984,7 @@ export class MockEngineAdapter implements EngineAdapter {
     this.emit('selectionChanged', { ids: [...this.selectedIds] });
     this.emit('outlineChanged', { items: this.getOutline() });
     this.emit('propertiesChanged', { context: await this.getProperties() });
+    this.emitPcb3dSceneIfPcb();
     this.renderer.schedulePaint();
   }
 
@@ -1108,6 +1135,25 @@ export class MockEngineAdapter implements EngineAdapter {
           value: it.layer || 'F.Cu',
           choices: this.appearance.layers.map((l) => ({ value: l.id, label: l.id })),
         });
+        if (this._kind === 'pcb' && it.shape !== 'via') {
+          positionFields.push({
+            id: 'side',
+            label: 'Side',
+            kind: 'enum',
+            value: it.layer === 'B.Cu' ? 'B.Cu' : 'F.Cu',
+            choices: [
+              { value: 'F.Cu', label: 'F.Cu (Top)' },
+              { value: 'B.Cu', label: 'B.Cu (Bottom)' },
+            ],
+          });
+          positionFields.push({
+            id: 'flip',
+            label: 'Flip Top ↔ Bottom',
+            kind: 'action',
+            value: 'Flip',
+            actionId: 'flip',
+          });
+        }
         positionFields.push({
           id: 'width',
           label: 'Width',
@@ -1128,6 +1174,26 @@ export class MockEngineAdapter implements EngineAdapter {
         { id: 'position', label: 'Position', fields: positionFields },
         { id: 'attributes', label: 'Attributes', fields: attributeFields },
       ];
+
+      if (this._kind === 'pcb' && it.shape !== 'via' && it.models && it.models.length > 0) {
+        const primaryModel = it.models.find((m) => !m.hidden) ?? it.models[0];
+        groups.splice(2, 0, {
+          id: 'model3d',
+          label: '3D Model',
+          fields: [
+            { id: 'modelPath', label: 'Model Path', kind: 'string', value: primaryModel.path, readonly: true },
+            { id: 'modelOffsetX', label: 'Offset X', kind: 'unit', value: primaryModel.offsetMm.x, unit: 'mm', step: 0.1 },
+            { id: 'modelOffsetY', label: 'Offset Y', kind: 'unit', value: primaryModel.offsetMm.y, unit: 'mm', step: 0.1 },
+            { id: 'modelOffsetZ', label: 'Offset Z', kind: 'unit', value: primaryModel.offsetMm.z, unit: 'mm', step: 0.1 },
+            { id: 'modelRotateX', label: 'Rotate X', kind: 'unit', value: primaryModel.rotateDeg.x, unit: '°', step: 15 },
+            { id: 'modelRotateY', label: 'Rotate Y', kind: 'unit', value: primaryModel.rotateDeg.y, unit: '°', step: 15 },
+            { id: 'modelRotateZ', label: 'Rotate Z', kind: 'unit', value: primaryModel.rotateDeg.z, unit: '°', step: 15 },
+            { id: 'modelScaleX', label: 'Scale X', kind: 'number', value: primaryModel.scale.x, step: 0.1, min: 0.01 },
+            { id: 'modelScaleY', label: 'Scale Y', kind: 'number', value: primaryModel.scale.y, step: 0.1, min: 0.01 },
+            { id: 'modelScaleZ', label: 'Scale Z', kind: 'number', value: primaryModel.scale.z, step: 0.1, min: 0.01 },
+          ],
+        });
+      }
 
       if (it.userFields && Object.keys(it.userFields).length > 0) {
         groups.splice(1, 0, {
@@ -1168,6 +1234,7 @@ export class MockEngineAdapter implements EngineAdapter {
     const yState = commonOrEmpty((i) => i.yMm, 0);
     const angleState = commonOrEmpty((i) => i.angle, 0);
     const layerState = commonOrEmpty((i) => i.layer || 'F.Cu', '');
+    const sideState = commonOrEmpty((i) => (i.layer === 'B.Cu' ? 'B.Cu' : 'F.Cu'), '');
     const widthState = commonOrEmpty((i) => i.widthMm, 0);
     const dnpState = commonOrEmpty((i) => Boolean(i.dnp), false);
     const bomState = commonOrEmpty((i) => Boolean(i.excludeFromBom), false);
@@ -1181,12 +1248,69 @@ export class MockEngineAdapter implements EngineAdapter {
       { id: 'y', label: 'Y', kind: 'unit', value: yState.value, mixed: yState.mixed, unit: 'mm', step: 0.1 },
       { id: 'angle', label: 'Orientation', kind: 'unit', value: angleState.value, mixed: angleState.mixed, unit: '°', step: 15 },
       { id: 'layer', label: 'Layer', kind: 'enum', value: layerState.value, mixed: layerState.mixed, choices: (this.appearance.layers.length ? this.appearance.layers : [{ id: 'F.Cu', name: 'F.Cu', color: '#e17e73', visible: true }]).map((l) => ({ value: l.id, label: l.id })) },
-      { id: 'width', label: 'Width', kind: 'unit', value: widthState.value, mixed: widthState.mixed, unit: 'mm', step: 0.05 },
     ];
+    if (this._kind === 'pcb') {
+      multiPos.push({
+        id: 'side',
+        label: 'Side',
+        kind: 'enum',
+        value: sideState.value,
+        mixed: sideState.mixed,
+        choices: [
+          { value: 'F.Cu', label: 'F.Cu (Top)' },
+          { value: 'B.Cu', label: 'B.Cu (Bottom)' },
+        ],
+      });
+    }
+    multiPos.push({ id: 'width', label: 'Width', kind: 'unit', value: widthState.value, mixed: widthState.mixed, unit: 'mm', step: 0.05 });
+
     const multiAttrs: PropertyField[] = [
       { id: 'dnp', label: 'Do Not Populate', kind: 'boolean', value: dnpState.value, mixed: dnpState.mixed },
       { id: 'excludeFromBom', label: 'Exclude from BOM', kind: 'boolean', value: bomState.value, mixed: bomState.mixed },
     ];
+
+    const multiGroups: PropertyGroup[] = [
+      { id: 'properties', label: 'Properties', fields: multiProps },
+      { id: 'position', label: 'Position', fields: multiPos },
+      { id: 'attributes', label: 'Attributes', fields: multiAttrs },
+    ];
+
+    if (this._kind === 'pcb' && selectedItems.some((i) => (i.models?.length ?? 0) > 0)) {
+      const getModel = (it: SceneItem) => it.models?.find((m) => !m.hidden) ?? it.models?.[0];
+      const modelNumField = (getter: (m: NonNullable<ReturnType<typeof getModel>>) => number, fallback: number) => {
+        const vals = selectedItems.map((it) => {
+          const m = getModel(it);
+          return m ? getter(m) : undefined;
+        });
+        const first = vals[0];
+        const mixed = first === undefined || vals.some((v) => v !== first);
+        return { value: mixed ? fallback : first, mixed };
+      };
+      const mox = modelNumField((m) => m.offsetMm.x, 0);
+      const moy = modelNumField((m) => m.offsetMm.y, 0);
+      const moz = modelNumField((m) => m.offsetMm.z, 0);
+      const mrx = modelNumField((m) => m.rotateDeg.x, 0);
+      const mry = modelNumField((m) => m.rotateDeg.y, 0);
+      const mrz = modelNumField((m) => m.rotateDeg.z, 0);
+      const msx = modelNumField((m) => m.scale.x, 1);
+      const msy = modelNumField((m) => m.scale.y, 1);
+      const msz = modelNumField((m) => m.scale.z, 1);
+      multiGroups.splice(2, 0, {
+        id: 'model3d',
+        label: '3D Model',
+        fields: [
+          { id: 'modelOffsetX', label: 'Offset X', kind: 'unit', value: mox.value, mixed: mox.mixed, unit: 'mm', step: 0.1 },
+          { id: 'modelOffsetY', label: 'Offset Y', kind: 'unit', value: moy.value, mixed: moy.mixed, unit: 'mm', step: 0.1 },
+          { id: 'modelOffsetZ', label: 'Offset Z', kind: 'unit', value: moz.value, mixed: moz.mixed, unit: 'mm', step: 0.1 },
+          { id: 'modelRotateX', label: 'Rotate X', kind: 'unit', value: mrx.value, mixed: mrx.mixed, unit: '°', step: 15 },
+          { id: 'modelRotateY', label: 'Rotate Y', kind: 'unit', value: mry.value, mixed: mry.mixed, unit: '°', step: 15 },
+          { id: 'modelRotateZ', label: 'Rotate Z', kind: 'unit', value: mrz.value, mixed: mrz.mixed, unit: '°', step: 15 },
+          { id: 'modelScaleX', label: 'Scale X', kind: 'number', value: msx.value, mixed: msx.mixed, step: 0.1, min: 0.01 },
+          { id: 'modelScaleY', label: 'Scale Y', kind: 'number', value: msy.value, mixed: msy.mixed, step: 0.1, min: 0.01 },
+          { id: 'modelScaleZ', label: 'Scale Z', kind: 'number', value: msz.value, mixed: msz.mixed, step: 0.1, min: 0.01 },
+        ],
+      });
+    }
 
     return {
       target: 'selection',
@@ -1194,11 +1318,7 @@ export class MockEngineAdapter implements EngineAdapter {
       subtitle: selectedItems.map((i) => this.resolvedRef(i)).join(', '),
       iconKind: selectedItems[0].kind,
       alternateTargets,
-      groups: [
-        { id: 'properties', label: 'Properties', fields: multiProps },
-        { id: 'position', label: 'Position', fields: multiPos },
-        { id: 'attributes', label: 'Attributes', fields: multiAttrs },
-      ],
+      groups: multiGroups,
     };
   }
 
@@ -1238,6 +1358,9 @@ export class MockEngineAdapter implements EngineAdapter {
       const targets = model.items.filter((i) => this.selectedIds.includes(i.id));
       const normPath = normalizeInstancePath(this.activeInstancePath);
       for (const it of targets) {
+        const primaryModel = it.models?.find((m) => !m.hidden) ?? it.models?.[0];
+        const modelIndex = primaryModel ? primaryModel.index : 0;
+
         if (fieldId === 'ref' && targets.length === 1) {
           const refStr = String(value ?? '').trim();
           if (refStr) {
@@ -1262,9 +1385,23 @@ export class MockEngineAdapter implements EngineAdapter {
           if (Number.isFinite(n)) it.yMm = n;
         } else if (fieldId === 'angle') {
           const n = Number(value);
-          if (Number.isFinite(n)) it.angle = ((n % 360) + 360) % 360;
-        } else if (fieldId === 'layer') {
-          it.layer = String(value ?? 'F.Cu');
+          if (Number.isFinite(n)) {
+            if (this._kind === 'pcb' && it.shape !== 'via') {
+              setFootprintAngle(it, n);
+            } else {
+              it.angle = normalizeAngleDeg(n);
+            }
+          }
+        } else if (fieldId === 'layer' || fieldId === 'side') {
+          const nextLayer = String(value ?? 'F.Cu');
+          if (this._kind === 'pcb' && it.shape !== 'via' && (nextLayer === 'F.Cu' || nextLayer === 'B.Cu')) {
+            const curSide = it.layer === 'B.Cu' ? 'B.Cu' : 'F.Cu';
+            if (nextLayer !== curSide) {
+              flipFootprintItem(it);
+            }
+          } else if (fieldId === 'layer') {
+            it.layer = nextLayer;
+          }
         } else if (fieldId === 'width') {
           const n = Number(value);
           if (Number.isFinite(n) && n > 0) it.widthMm = n;
@@ -1272,6 +1409,33 @@ export class MockEngineAdapter implements EngineAdapter {
           it.dnp = Boolean(value);
         } else if (fieldId === 'excludeFromBom') {
           it.excludeFromBom = Boolean(value);
+        } else if (fieldId === 'modelOffsetX') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, offsetMm: { x: n } });
+        } else if (fieldId === 'modelOffsetY') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, offsetMm: { y: n } });
+        } else if (fieldId === 'modelOffsetZ') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, offsetMm: { z: n } });
+        } else if (fieldId === 'modelRotateX') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, rotateDeg: { x: n } });
+        } else if (fieldId === 'modelRotateY') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, rotateDeg: { y: n } });
+        } else if (fieldId === 'modelRotateZ') {
+          const n = Number(value);
+          if (Number.isFinite(n)) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, rotateDeg: { z: n } });
+        } else if (fieldId === 'modelScaleX') {
+          const n = Number(value);
+          if (Number.isFinite(n) && n > 0) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, scale: { x: n } });
+        } else if (fieldId === 'modelScaleY') {
+          const n = Number(value);
+          if (Number.isFinite(n) && n > 0) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, scale: { y: n } });
+        } else if (fieldId === 'modelScaleZ') {
+          const n = Number(value);
+          if (Number.isFinite(n) && n > 0) applyModelTransformUpdate(it, { footprintId: it.id, modelIndex, scale: { z: n } });
         } else if (fieldId.startsWith('field:')) {
           const k = fieldId.slice(6);
           if (!it.userFields) it.userFields = {};
@@ -1518,7 +1682,22 @@ export class MockEngineAdapter implements EngineAdapter {
           this.applyMutation(() => {
             for (const it of this.currentModel().items) {
               if (this.selectedIds.includes(it.id)) {
-                it.angle = (it.angle + 90) % 360;
+                if (this._kind === 'pcb' && it.shape !== 'via') {
+                  rotateFootprintItem(it, 90);
+                } else {
+                  it.angle = (it.angle + 90) % 360;
+                }
+              }
+            }
+          });
+        }
+        break;
+      case 'flip':
+        if (this._kind === 'pcb' && this.selectedIds.length > 0) {
+          this.applyMutation(() => {
+            for (const it of this.currentModel().items) {
+              if (this.selectedIds.includes(it.id) && it.shape !== 'via') {
+                flipFootprintItem(it);
               }
             }
           });
@@ -1727,6 +1906,7 @@ export class MockEngineAdapter implements EngineAdapter {
       this.emit('appearanceChanged', { state: this.cloneAppearance() });
     }
     this.emit('statusChanged', this.getStatus());
+    this.emitPcb3dSceneIfPcb();
     this.renderer.schedulePaint();
     this.onGridChanged?.(this._kind, Boolean(visible), this.gridStepMm);
   }
@@ -1789,6 +1969,7 @@ export class MockEngineAdapter implements EngineAdapter {
     } else {
       this.crossProbedIds = [];
     }
+    this.emitPcb3dSceneIfPcb();
     this.renderer.schedulePaint();
   }
 
@@ -1797,10 +1978,18 @@ export class MockEngineAdapter implements EngineAdapter {
     const matchingDocs = [...this.files.keys()].filter((p) =>
       targetKind === 'pcb' ? p.endsWith('.kicad_pcb') : p.endsWith('.kicad_sch'),
     );
+    let mappedIds = [...itemIds];
+    if (this._kind === 'pcb' && itemIds.length > 0) {
+      const itemsById = new Map(this.currentModel().items.map((it) => [it.id, it]));
+      mappedIds = itemIds.map((id) => {
+        const fp = itemsById.get(id);
+        return extractSchematicUuidFromPath(fp?.schematicPath) ?? id;
+      });
+    }
     this.emit('crossProbe', {
       targetKind,
       documentPath: matchingDocs[0],
-      itemIds: [...itemIds],
+      itemIds: mappedIds,
       netName,
     });
   }
@@ -1835,6 +2024,7 @@ export class MockEngineAdapter implements EngineAdapter {
       await this.select(marker.itemIds);
     }
     this.renderer.focusPointMm(marker.xMm, marker.yMm);
+    this.emit('viewportFocus', { xMm: marker.xMm, yMm: marker.yMm, itemIds: [...marker.itemIds] });
     this.renderer.schedulePaint();
   }
 
@@ -1928,8 +2118,6 @@ export class MockEngineAdapter implements EngineAdapter {
         this.lastModifiedInstancePathByFile.get(filePath) ?? this.activeInstancePath,
       );
       this.files.set(filePath, serialized);
-      const updatedAst = parseSExpr(decodeUtf8(serialized));
-      if (updatedAst) this.rawAstByFile.set(filePath, updatedAst);
       this.savedSigByFile.set(filePath, modelSignature(model));
       deltas.push({ path: filePath, bytes: serialized });
     }
@@ -1978,6 +2166,7 @@ export class MockEngineAdapter implements EngineAdapter {
             this.savedSigByFile.set(path, modelSignature(parsed.model));
           }
           this.emit('outlineChanged', { items: this.getOutline() });
+          this.emitPcb3dSceneIfPcb();
           this.renderer.schedulePaint();
         } else {
           // Invalidate cached non-active sheet/file model so enterSheet() reloads fresh bytes
@@ -2066,5 +2255,86 @@ export class MockEngineAdapter implements EngineAdapter {
 
   async getProjectLocalState(): Promise<{ path: string; json: string } | null> {
     return this.getProjectLocalStateSync();
+  }
+
+  // ==========================================================================
+  // Interactive 3D PCB Layout Extensions
+  // ==========================================================================
+
+  getPcb3dScene(): Pcb3dSceneSnapshot | null {
+    if (this._kind !== 'pcb') return null;
+    return buildPcb3dSceneSnapshot({
+      documentPath: this.activeFile,
+      model: this.currentModel(),
+      selectedIds: this.selectedIds,
+      highlightedNetName: this.highlightedNetName,
+      crossProbedIds: this.crossProbedIds,
+      gridVisible: this.gridVisible,
+      gridStepMm: this.gridStepMm,
+    });
+  }
+
+  async moveItems(moves: Array<{ id: string; xMm: number; yMm: number }>): Promise<void> {
+    if (moves.length === 0) return;
+    this.applyMutation(() => {
+      const model = this.currentModel();
+      const byId = new Map(model.items.map((it) => [it.id, it]));
+      for (const mv of moves) {
+        const target = byId.get(mv.id);
+        if (target && Number.isFinite(mv.xMm) && Number.isFinite(mv.yMm)) {
+          target.xMm = roundMm(mv.xMm);
+          target.yMm = roundMm(mv.yMm);
+        }
+      }
+    });
+  }
+
+  async transformFootprints(ops: PcbFootprintTransformOp[]): Promise<void> {
+    if (ops.length === 0) return;
+    this.applyMutation(() => {
+      const model = this.currentModel();
+      const byId = new Map(model.items.map((it) => [it.id, it]));
+      for (const op of ops) {
+        const target = byId.get(op.id);
+        if (target && target.shape !== 'via') {
+          applyFootprintTransformOp(target, op);
+        }
+      }
+    });
+  }
+
+  async alignFootprints(params: { ids: string[]; mode: PcbAlignMode }): Promise<void> {
+    const moves = computeAlignedMoves(this.currentModel().items, params.ids, params.mode);
+    if (moves.length === 0) return;
+    await this.moveItems(moves);
+  }
+
+  async setModelTransform(update: PcbModelTransformUpdate): Promise<void> {
+    this.applyMutation(() => {
+      const target = this.currentModel().items.find(
+        (it) => it.id === update.footprintId && it.shape !== 'via',
+      );
+      if (target) {
+        applyModelTransformUpdate(target, update);
+      }
+    });
+  }
+
+  async focusItems(itemIds: string[]): Promise<void> {
+    if (itemIds.length === 0) return;
+    const idSet = new Set(itemIds);
+    const matched = this.currentModel().items.filter((it) => idSet.has(it.id));
+    if (matched.length === 0) return;
+    let sumX = 0;
+    let sumY = 0;
+    for (const it of matched) {
+      sumX += it.xMm;
+      sumY += it.yMm;
+    }
+    const xMm = roundMm(sumX / matched.length);
+    const yMm = roundMm(sumY / matched.length);
+    this.renderer.focusPointMm(xMm, yMm);
+    this.emit('viewportFocus', { xMm, yMm, itemIds: matched.map((m) => m.id) });
+    this.renderer.schedulePaint();
   }
 }
