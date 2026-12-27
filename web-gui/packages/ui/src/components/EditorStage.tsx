@@ -117,11 +117,24 @@ export const EditorStage: React.FC<EditorStageProps> = ({ previewFile, onClearPr
       const vx = rect ? e.clientX - rect.left : 0;
       const vy = rect ? e.clientY - rect.top : 0;
       const worldPt = activeEngine.screenToWorldMm?.(vx, vy) ?? undefined;
+      const isWasm = activeEngine.id.startsWith('wasm-');
+
+      if (isWasm) {
+        activeEngine.focusViewport?.(vx, vy);
+      }
 
       if (activeTab.kind === 'pcb' || activeTab.kind === 'fp') {
-        await activeEngine.placeFootprint(payload, worldPt);
+        if (isWasm) {
+          await activeEngine.placeFootprint(payload, worldPt, { interactive: true });
+        } else {
+          await activeEngine.placeFootprint(payload, worldPt);
+        }
       } else {
-        await activeEngine.placeSymbol(payload, worldPt);
+        if (isWasm) {
+          await activeEngine.placeSymbol(payload, worldPt, { interactive: true });
+        } else {
+          await activeEngine.placeSymbol(payload, worldPt);
+        }
       }
       setPendingPlacePart(null);
     } catch (err) {

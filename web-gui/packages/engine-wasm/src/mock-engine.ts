@@ -12,6 +12,7 @@ import type {
   KiCadLibraryPayload,
   NetAppearance,
   NetItem,
+  PlaceOptions,
   PropertyContext,
   PropertyField,
   PropertyGroup,
@@ -1922,6 +1923,8 @@ export class MockEngineAdapter implements EngineAdapter {
     }
   }
 
+  focusViewport(_viewportX?: number, _viewportY?: number): void {}
+
   screenToWorldMm(viewportX: number, viewportY: number): { x: number; y: number } | null {
     return this.renderer.screenToWorldMm(viewportX, viewportY);
   }
@@ -1929,6 +1932,7 @@ export class MockEngineAdapter implements EngineAdapter {
   async placeSymbol(
     payload: KiCadLibraryPayload,
     positionMm?: { x: number; y: number },
+    _options?: PlaceOptions,
   ): Promise<void> {
     const pos = positionMm ?? { x: 25, y: 15 };
     const snappedX = this.toolParams.snapToGrid
@@ -1994,6 +1998,7 @@ export class MockEngineAdapter implements EngineAdapter {
   async placeFootprint(
     payload: KiCadLibraryPayload,
     positionMm?: { x: number; y: number },
+    _options?: PlaceOptions,
   ): Promise<void> {
     const pos = positionMm ?? { x: 25, y: 15 };
     const snappedX = this.toolParams.snapToGrid

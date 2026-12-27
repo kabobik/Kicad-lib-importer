@@ -12,6 +12,7 @@ import type {
   KiCadLibraryPayload,
   NetAppearance,
   NetItem,
+  PlaceOptions,
   PropertyContext,
   PropertyField,
   PropertyTargetKind,
@@ -691,6 +692,21 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.emit('historyChanged', { canUndo: bridge.canUndo(), canRedo: bridge.canRedo() });
   }
 
+  focusViewport(viewportX?: number, viewportY?: number): void {
+    if (this.disposed) return;
+    try {
+      this.hostHandle?.iframe?.focus();
+    } catch {
+      // ignore iframe focus errors
+    }
+    try {
+      this.hostHandle?.iframe?.contentWindow?.focus();
+    } catch {
+      // ignore iframe contentWindow focus errors
+    }
+    this.bridge?.focusCanvas?.(viewportX, viewportY);
+  }
+
   screenToWorldMm(viewportX: number, viewportY: number): { x: number; y: number } | null {
     if (!this.bridge || this.disposed) return null;
     try {
@@ -703,13 +719,21 @@ export class WasmEngineAdapter implements EngineAdapter {
   async placeSymbol(
     payload: KiCadLibraryPayload,
     positionMm?: { x: number; y: number },
+    options?: PlaceOptions,
   ): Promise<void> {
     const bridge = this.requireBridge();
     const wasDirty = bridge.isDirty();
     const pushCountBefore = this.bridgePushCount;
-    const positionJson =
-      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y)
-        ? JSON.stringify({ x: positionMm.x, y: positionMm.y })
+    const hasFinitePos = Boolean(
+      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y),
+    );
+    const interactive = options?.interactive === true;
+    const positionJson = hasFinitePos
+      ? interactive
+        ? JSON.stringify({ x: positionMm!.x, y: positionMm!.y, interactive: true })
+        : JSON.stringify({ x: positionMm!.x, y: positionMm!.y })
+      : interactive
+        ? JSON.stringify({ interactive: true })
         : '';
     const ok = bridge.placeSymbolJson(JSON.stringify(payload), positionJson);
     if (!ok) {
@@ -726,13 +750,21 @@ export class WasmEngineAdapter implements EngineAdapter {
   async placeFootprint(
     payload: KiCadLibraryPayload,
     positionMm?: { x: number; y: number },
+    options?: PlaceOptions,
   ): Promise<void> {
     const bridge = this.requireBridge();
     const wasDirty = bridge.isDirty();
     const pushCountBefore = this.bridgePushCount;
-    const positionJson =
-      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y)
-        ? JSON.stringify({ x: positionMm.x, y: positionMm.y })
+    const hasFinitePos = Boolean(
+      positionMm && Number.isFinite(positionMm.x) && Number.isFinite(positionMm.y),
+    );
+    const interactive = options?.interactive === true;
+    const positionJson = hasFinitePos
+      ? interactive
+        ? JSON.stringify({ x: positionMm!.x, y: positionMm!.y, interactive: true })
+        : JSON.stringify({ x: positionMm!.x, y: positionMm!.y })
+      : interactive
+        ? JSON.stringify({ interactive: true })
         : '';
     const ok = bridge.placeFootprintJson(JSON.stringify(payload), positionJson);
     if (!ok) {

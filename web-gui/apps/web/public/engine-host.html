@@ -97,15 +97,21 @@
           const trimmed = posOrX.trim();
           if (!trimmed) return '';
           const parsed = safeJson(trimmed, null);
-          if (
-            parsed &&
-            typeof parsed === 'object' &&
-            typeof parsed.x === 'number' &&
-            typeof parsed.y === 'number' &&
-            Number.isFinite(parsed.x) &&
-            Number.isFinite(parsed.y)
-          ) {
-            return JSON.stringify({ x: parsed.x, y: parsed.y });
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const interactive = parsed.interactive === true;
+            const hasFinitePos =
+              typeof parsed.x === 'number' &&
+              typeof parsed.y === 'number' &&
+              Number.isFinite(parsed.x) &&
+              Number.isFinite(parsed.y);
+            if (hasFinitePos) {
+              return interactive
+                ? JSON.stringify({ x: parsed.x, y: parsed.y, interactive: true })
+                : JSON.stringify({ x: parsed.x, y: parsed.y });
+            }
+            if (interactive) {
+              return JSON.stringify({ interactive: true });
+            }
           }
           return '';
         }
@@ -117,15 +123,21 @@
         ) {
           return JSON.stringify({ x: posOrX, y: yMm });
         }
-        if (
-          posOrX &&
-          typeof posOrX === 'object' &&
-          typeof posOrX.x === 'number' &&
-          typeof posOrX.y === 'number' &&
-          Number.isFinite(posOrX.x) &&
-          Number.isFinite(posOrX.y)
-        ) {
-          return JSON.stringify({ x: posOrX.x, y: posOrX.y });
+        if (posOrX && typeof posOrX === 'object' && !Array.isArray(posOrX)) {
+          const interactive = posOrX.interactive === true;
+          const hasFinitePos =
+            typeof posOrX.x === 'number' &&
+            typeof posOrX.y === 'number' &&
+            Number.isFinite(posOrX.x) &&
+            Number.isFinite(posOrX.y);
+          if (hasFinitePos) {
+            return interactive
+              ? JSON.stringify({ x: posOrX.x, y: posOrX.y, interactive: true })
+              : JSON.stringify({ x: posOrX.x, y: posOrX.y });
+          }
+          if (interactive) {
+            return JSON.stringify({ interactive: true });
+          }
         }
         return '';
       }
@@ -1189,6 +1201,29 @@
                 canvas.style.height = height + 'px';
               }
               window.dispatchEvent(new Event('resize'));
+            },
+            focusCanvas(viewportX, viewportY) {
+              try { window.focus(); } catch {}
+              const canvas = document.getElementById('canvas');
+              if (canvas) {
+                try {
+                  canvas.focus({ preventScroll: true });
+                } catch {
+                  try { canvas.focus(); } catch {}
+                }
+              }
+              if (
+                typeof viewportX === 'number' &&
+                typeof viewportY === 'number' &&
+                Number.isFinite(viewportX) &&
+                Number.isFinite(viewportY)
+              ) {
+                const evtInit = { clientX: viewportX, clientY: viewportY, bubbles: true, cancelable: true };
+                const target = canvas || document;
+                try {
+                  target.dispatchEvent(new MouseEvent('mousemove', evtInit));
+                } catch {}
+              }
             },
             screenToWorldMm(viewportX, viewportY) {
               if (

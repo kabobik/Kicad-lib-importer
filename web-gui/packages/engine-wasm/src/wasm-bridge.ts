@@ -69,6 +69,7 @@ export interface WasmBridgeModule {
   // Viewport & coordinates
   attachCanvas(canvasId: string, width: number, height: number, dpr: number): void;
   resizeViewport(width: number, height: number, dpr: number): void;
+  focusCanvas?(viewportX?: number, viewportY?: number): void;
   screenToWorldMm(viewportX: number, viewportY: number): { x: number; y: number } | null;
   zoomBy(factor: number): void;
   zoomFit(): void;

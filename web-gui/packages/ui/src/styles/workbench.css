@@ -1765,6 +1765,7 @@ input::-webkit-inner-spin-button {
 
 .lib-table tr[data-part] {
   cursor: pointer;
+  user-select: none;
 }
 
 .lib-table tr[data-part]:hover,
@@ -1986,6 +1987,31 @@ input::-webkit-inner-spin-button {
 
 .lib-place-btn:hover:not(:disabled) {
   background: #2b4a43;
+}
+
+.lib-drag-ghost {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  box-shadow: 0 8px 20px #0008;
+  color: var(--text);
+  font-size: 12px;
+  max-width: 240px;
+  white-space: nowrap;
+}
+
+.lib-drag-ghost small {
+  font: 10px var(--mono);
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Nets & ERC/DRC Panel */

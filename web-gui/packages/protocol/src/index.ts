@@ -223,6 +223,10 @@ export interface EngineViewportMount {
   container: HTMLElement;
 }
 
+export interface PlaceOptions {
+  interactive?: boolean;
+}
+
 export interface EngineEventMap {
   ready: { documentPath: string };
   busy: { busy: boolean; label?: string };
@@ -293,9 +297,18 @@ export interface EngineAdapter {
   setTool(toolId: ToolId): Promise<void>;
   cancelTool(): Promise<void>;
   runAction(actionId: string): Promise<void>;
+  focusViewport?(viewportX?: number, viewportY?: number): void;
   screenToWorldMm?(viewportX: number, viewportY: number): { x: number; y: number } | null;
-  placeSymbol(payload: KiCadLibraryPayload, positionMm?: { x: number; y: number }): Promise<void>;
-  placeFootprint(payload: KiCadLibraryPayload, positionMm?: { x: number; y: number }): Promise<void>;
+  placeSymbol(
+    payload: KiCadLibraryPayload,
+    positionMm?: { x: number; y: number },
+    options?: PlaceOptions,
+  ): Promise<void>;
+  placeFootprint(
+    payload: KiCadLibraryPayload,
+    positionMm?: { x: number; y: number },
+    options?: PlaceOptions,
+  ): Promise<void>;
   zoomBy(factor: number): void;
   zoomFit(): void;
   setGrid(visible: boolean, stepMm?: number): void;

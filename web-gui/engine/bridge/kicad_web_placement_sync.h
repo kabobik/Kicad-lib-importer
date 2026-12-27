@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <wx/intl.h>
 #include <wx/string.h>
+#include <wx/weakref.h>
 
 #include <base_units.h>
 #include <eda_item.h>
@@ -118,16 +119,23 @@ inline bool ParseOptionalPositionMm( const std::string& aPositionJson,
                                      const EDA_IU_SCALE& aScale,
                                      bool* aOutHasPos,
                                      VECTOR2I* aOutPosIU,
-                                     std::string* aOutError )
+                                     std::string* aOutError,
+                                     bool* aOutInteractive = nullptr )
 {
     if( aOutHasPos )
         *aOutHasPos = false;
     if( aOutPosIU )
         *aOutPosIU = VECTOR2I( 0, 0 );
+    if( aOutInteractive )
+        *aOutInteractive = false;
 
     const std::string trimmed = TrimCopy( aPositionJson );
     if( trimmed.empty() )
+    {
+        if( aOutInteractive )
+            *aOutInteractive = true;
         return true;
+    }
 
     const json pos = json::parse( trimmed, nullptr, /*allow_exceptions*/ false );
     if( pos.is_discarded() || !pos.is_object() )
@@ -138,6 +146,20 @@ inline bool ParseOptionalPositionMm( const std::string& aPositionJson,
     }
 
     if( pos.empty() )
+    {
+        if( aOutInteractive )
+            *aOutInteractive = true;
+        return true;
+    }
+
+    const bool interactive =
+        pos.contains( "interactive" ) && pos["interactive"].is_boolean()
+            ? pos["interactive"].get<bool>()
+            : false;
+    if( aOutInteractive )
+        *aOutInteractive = interactive;
+
+    if( !pos.contains( "x" ) && !pos.contains( "y" ) && interactive )
         return true;
 
     if( !pos.contains( "x" ) || !pos.contains( "y" ) || !pos["x"].is_number() || !pos["y"].is_number() )
@@ -221,12 +243,15 @@ inline std::unique_ptr<FOOTPRINT> ParseAndPrepareFootprint( PCB_EDIT_FRAME* aFra
                                                             const std::string& aPositionJson,
                                                             bool* aOutHasPos,
                                                             VECTOR2I* aOutPosIU,
-                                                            std::string* aOutError )
+                                                            std::string* aOutError,
+                                                            bool* aOutInteractive = nullptr )
 {
     if( aOutHasPos )
         *aOutHasPos = false;
     if( aOutPosIU )
         *aOutPosIU = VECTOR2I( 0, 0 );
+    if( aOutInteractive )
+        *aOutInteractive = false;
 
     if( !aFrame || !aFrame->GetBoard() )
     {
@@ -243,7 +268,8 @@ inline std::unique_ptr<FOOTPRINT> ParseAndPrepareFootprint( PCB_EDIT_FRAME* aFra
         return nullptr;
     }
 
-    if( !ParseOptionalPositionMm( aPositionJson, pcbIUScale, aOutHasPos, aOutPosIU, aOutError ) )
+    if( !ParseOptionalPositionMm( aPositionJson, pcbIUScale, aOutHasPos, aOutPosIU, aOutError,
+                                  aOutInteractive ) )
         return nullptr;
 
     const std::string name = ( payload.contains( "name" ) && payload["name"].is_string() )
@@ -543,6 +569,8 @@ inline bool CommitPlacedFootprint( PCB_EDIT_FRAME* aFrame,
         tm->RunAction<EDA_ITEMS*>( ACTIONS::selectItems, &toSel );
     }
 
+    if( auto* canvas = aFrame->GetCanvas() )
+        canvas->ForceRefresh();
     aFrame->Refresh();
 
     if( aOutId )
@@ -555,6 +583,8 @@ inline bool CommitPlacedFootprint( PCB_EDIT_FRAME* aFrame,
 
 inline bool RunInteractiveFootprintPlacement( PCB_EDIT_FRAME* aFrame,
                                               std::unique_ptr<FOOTPRINT>& aFp,
+                                              bool aHasPos,
+                                              const VECTOR2I& aPosIU,
                                               std::string* aOutId,
                                               std::string* aOutRef )
 {
@@ -563,16 +593,22 @@ inline bool RunInteractiveFootprintPlacement( PCB_EDIT_FRAME* aFrame,
 
     TOOL_MANAGER* tm = aFrame->GetToolManager();
     PCB_DRAW_PANEL_GAL* canvas = aFrame->GetCanvas();
+    KIGFX::VIEW* view = canvas ? canvas->GetView() : ( tm ? tm->GetView() : nullptr );
     KIGFX::VIEW_CONTROLS* vc = canvas ? canvas->GetViewControls() : nullptr;
     PCB_SELECTION_TOOL* selTool = tm ? tm->GetTool<PCB_SELECTION_TOOL>() : nullptr;
 
     if( !tm || !vc || !selTool )
         return false;
 
+    tm->RunAction( ACTIONS::cancelInteractive );
+    tm->RunAction( ACTIONS::cancelInteractive );
     tm->RunAction( ACTIONS::selectionClear );
 
+    const VECTOR2I startPos = aHasPos ? aPosIU
+                                      : ( view ? VECTOR2I( view->GetCenter() ) : VECTOR2I( 0, 0 ) );
+
     FOOTPRINT* fp = aFp.release();
-    fp->SetPosition( vc->GetCursorPosition() );
+    fp->SetPosition( startPos );
 
     BOARD_COMMIT commit( aFrame );
     EDA_ITEMS toSel{ fp };
@@ -580,13 +616,28 @@ inline bool RunInteractiveFootprintPlacement( PCB_EDIT_FRAME* aFrame,
     commit.Add( fp );
 
     PCB_SELECTION& selection = selTool->GetSelection();
-    selection.SetReferencePoint( fp->GetPosition() );
-    vc->SetCursorPosition( vc->GetMousePosition(), false );
+    selection.SetReferencePoint( startPos );
+    vc->SetCursorPosition( VECTOR2D( startPos ), false );
     tm->ProcessEvent( EVENTS::SelectedEvent );
+
+    if( canvas )
+        canvas->ForceRefresh();
+
+    wxWeakRef<PCB_EDIT_FRAME> weakFrame( aFrame );
+    aFrame->CallAfter( [weakFrame]()
+    {
+        if( PCB_EDIT_FRAME* f = weakFrame.get() )
+        {
+            if( auto* c = f->GetCanvas() )
+                c->ForceRefresh();
+        }
+    } );
 
     if( tm->RunSynchronousAction( PCB_ACTIONS::move, &commit ) )
     {
         commit.Push( wxT( "Place Footprint" ) );
+        if( canvas )
+            canvas->ForceRefresh();
         aFrame->Refresh();
 
         if( aOutId )
@@ -598,6 +649,9 @@ inline bool RunInteractiveFootprintPlacement( PCB_EDIT_FRAME* aFrame,
     }
 
     commit.Revert();
+    if( canvas )
+        canvas->ForceRefresh();
+    aFrame->Refresh();
     return false;
 }
 
@@ -730,12 +784,15 @@ inline std::unique_ptr<SCH_SYMBOL> ParseAndPrepareSymbol( SCH_EDIT_FRAME* aFrame
                                                           const std::string& aPositionJson,
                                                           bool* aOutHasPos,
                                                           VECTOR2I* aOutPosIU,
-                                                          std::string* aOutError )
+                                                          std::string* aOutError,
+                                                          bool* aOutInteractive = nullptr )
 {
     if( aOutHasPos )
         *aOutHasPos = false;
     if( aOutPosIU )
         *aOutPosIU = VECTOR2I( 0, 0 );
+    if( aOutInteractive )
+        *aOutInteractive = false;
 
     if( !aFrame || !aFrame->GetScreen() || !aFrame->GetToolManager() )
     {
@@ -752,7 +809,8 @@ inline std::unique_ptr<SCH_SYMBOL> ParseAndPrepareSymbol( SCH_EDIT_FRAME* aFrame
         return nullptr;
     }
 
-    if( !ParseOptionalPositionMm( aPositionJson, schIUScale, aOutHasPos, aOutPosIU, aOutError ) )
+    if( !ParseOptionalPositionMm( aPositionJson, schIUScale, aOutHasPos, aOutPosIU, aOutError,
+                                  aOutInteractive ) )
         return nullptr;
 
     const bool hasPos = aOutHasPos ? *aOutHasPos : false;
@@ -1150,9 +1208,10 @@ inline bool CommitPlacedSymbol( SCH_EDIT_FRAME* aFrame,
         return false;
 
     SCH_SYMBOL* sym = aSym.release();
-
+    SCH_SCREEN* screen = aFrame->GetScreen();
+    aFrame->AddToScreen( sym, screen );
     SCH_COMMIT commit( aFrame );
-    commit.Add( sym );
+    commit.Added( sym, screen );
     commit.Push( _( "Place Symbol" ) );
 
     if( TOOL_MANAGER* tm = aFrame->GetToolManager() )
@@ -1162,6 +1221,8 @@ inline bool CommitPlacedSymbol( SCH_EDIT_FRAME* aFrame,
         tm->RunAction<EDA_ITEMS*>( ACTIONS::selectItems, &toSel );
     }
 
+    if( auto* canvas = aFrame->GetCanvas() )
+        canvas->ForceRefresh();
     aFrame->Refresh();
 
     if( aOutId )
@@ -1174,6 +1235,8 @@ inline bool CommitPlacedSymbol( SCH_EDIT_FRAME* aFrame,
 
 inline void RunInteractiveSymbolPlacement( SCH_EDIT_FRAME* aFrame,
                                            std::unique_ptr<SCH_SYMBOL>& aSym,
+                                           bool aHasPos,
+                                           const VECTOR2I& aPosIU,
                                            const std::function<bool()>& aPermitted,
                                            const std::function<void( bool )>& aOnFinished )
 {
@@ -1184,10 +1247,30 @@ inline void RunInteractiveSymbolPlacement( SCH_EDIT_FRAME* aFrame,
         return;
     }
 
+    TOOL_MANAGER* tm = aFrame->GetToolManager();
+    SCH_DRAW_PANEL* canvas = aFrame->GetCanvas();
+    KIGFX::VIEW* view = canvas ? canvas->GetView() : tm->GetView();
+    KIGFX::VIEW_CONTROLS* vc = canvas ? canvas->GetViewControls() : nullptr;
+
+    tm->RunAction( ACTIONS::cancelInteractive );
+    tm->RunAction( ACTIONS::cancelInteractive );
+
+    const VECTOR2I startPos = aHasPos ? aPosIU
+                                      : ( view ? VECTOR2I( view->GetCenter() ) : VECTOR2I( 0, 0 ) );
+
     SCH_SYMBOL* sym = aSym.release();
-    aFrame->GetToolManager()->RunAction<SCH_ACTIONS::PLACE_SYMBOL_PARAMS>(
+    sym->SetPosition( startPos );
+
+    if( vc )
+        vc->SetCursorPosition( VECTOR2D( startPos ), false );
+
+    tm->RunAction<SCH_ACTIONS::PLACE_SYMBOL_PARAMS>(
         SCH_ACTIONS::placeSymbol,
         SCH_ACTIONS::PLACE_SYMBOL_PARAMS{ sym, true, aPermitted, aOnFinished } );
+
+    tm->PostAction( ACTIONS::refreshPreview );
+    if( canvas )
+        canvas->ForceRefresh();
 }
 
 inline std::string ExportNetlist( SCH_EDIT_FRAME* aFrame )

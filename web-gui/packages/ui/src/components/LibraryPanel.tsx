@@ -1,5 +1,6 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  KiCadLibraryPayload,
   LibraryFieldDef,
   LibraryManagerService,
   LibraryProvider,
@@ -26,7 +27,6 @@ import {
 
 const ROW_HEIGHT = 23;
 const OVERSCAN = 6;
-const PART_MIME = 'application/x-kicad-workbench-part';
 const COL_MIME = 'application/x-kicad-column';
 
 type VirtualRow =
@@ -202,10 +202,21 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
   } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const isDraggingPartRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const unmountedRef = useRef(false);
+  const activeEngineRef = useRef(activeEngine);
+  const activeTabRef = useRef(activeTab);
+  activeEngineRef.current = activeEngine;
+  activeTabRef.current = activeTab;
   const lastHydratedProfileKeyRef = useRef<string | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(360);
+  const [dragGhost, setDragGhost] = useState<{
+    name: string;
+    tag: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   // Load field definitions when provider or library sources change
   useEffect(() => {
@@ -469,25 +480,12 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
     return () => ro.disconnect();
   }, []);
 
-  // Ensure body drag class is always cleared on drop/dragend or component unmount
+  // Clean up any active pointer drag and mark unmounted on component unmount
   useEffect(() => {
-    const clearPartDrag = () => {
-      if (!isDraggingPartRef.current) return;
-      isDraggingPartRef.current = false;
-      if (typeof document !== 'undefined') {
-        document.body.classList.remove('is-dragging-layout');
-      }
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('dragend', clearPartDrag);
-      window.addEventListener('drop', clearPartDrag);
-    }
+    unmountedRef.current = false;
     return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('dragend', clearPartDrag);
-        window.removeEventListener('drop', clearPartDrag);
-      }
-      clearPartDrag();
+      unmountedRef.current = true;
+      dragCleanupRef.current?.();
     };
   }, []);
 
@@ -599,18 +597,41 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
 
   const handlePlaceClick = async (rec: LibraryRecord) => {
     if (!activeProvider || !activeEngine || !activeTab || !canPlaceTarget) return;
+    const targetEngine = activeEngine;
+    const targetTab = activeTab;
     try {
       const rawPayload = await activeProvider.resolvePayload(rec.id);
       const payload = await enrichLibraryPayload(rawPayload, services?.baseLibraryResolver);
-      if (activeEngine.id.startsWith('wasm-')) {
-        if (activeTab.kind === 'pcb') {
-          await activeEngine.placeFootprint(payload);
+      if (
+        unmountedRef.current ||
+        activeEngineRef.current !== targetEngine ||
+        activeTabRef.current?.id !== targetTab.id
+      ) {
+        return;
+      }
+      if (targetEngine.id.startsWith('wasm-')) {
+        const viewportEl =
+          typeof document !== 'undefined'
+            ? document.querySelector('#stage .viewport-host')
+            : null;
+        const rect = viewportEl?.getBoundingClientRect();
+        let centerWorldPt: { x: number; y: number } | undefined;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const cx = rect.width / 2;
+          const cy = rect.height / 2;
+          targetEngine.focusViewport?.(cx, cy);
+          centerWorldPt = targetEngine.screenToWorldMm?.(cx, cy) ?? undefined;
         } else {
-          await activeEngine.placeSymbol(payload);
+          targetEngine.focusViewport?.();
+        }
+        if (targetTab.kind === 'pcb') {
+          await targetEngine.placeFootprint(payload, centerWorldPt, { interactive: true });
+        } else {
+          await targetEngine.placeSymbol(payload, centerWorldPt, { interactive: true });
         }
       } else {
         setPendingPlacePart(payload);
-        await activeEngine.setTool('place');
+        await targetEngine.setTool('place');
       }
       if (typeof window !== 'undefined' && window.innerWidth <= 760) {
         toggleSide(sideOf.library, false);
@@ -619,6 +640,176 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
       useTaskStore
         .getState()
         .pushNotice(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleRowPointerDown = (
+    e: React.PointerEvent<HTMLTableRowElement>,
+    rec: LibraryRecord,
+  ) => {
+    if (!canPlaceTarget || e.button !== 0 || !activeProvider || !activeEngine || !activeTab) {
+      return;
+    }
+    dragCleanupRef.current?.();
+
+    const targetProvider = activeProvider;
+    const targetEngine = activeEngine;
+    const targetTab = activeTab;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const activePointerId = e.pointerId;
+    const tag = rec.symbolLibId || rec.footprintLibId || rec.refPrefix || rec.id;
+
+    let dragActive = false;
+    let handedOff = false;
+    let cleanedUp = false;
+    let payloadPromise: Promise<KiCadLibraryPayload> | null = null;
+
+    const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      dragCleanupRef.current = null;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
+        window.removeEventListener('blur', onWindowBlur);
+      }
+      if (dragActive) {
+        if (!unmountedRef.current) {
+          setDragGhost(null);
+        }
+        if (typeof document !== 'undefined') {
+          document.body.classList.remove('is-dragging-layout');
+        }
+      }
+    };
+
+    const isSamePointer = (ev: PointerEvent): boolean => {
+      if (
+        typeof activePointerId === 'number' &&
+        typeof ev.pointerId === 'number' &&
+        ev.pointerId !== activePointerId
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (handedOff || !isSamePointer(ev)) return;
+      if (!dragActive) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= 6) {
+          return;
+        }
+        dragActive = true;
+        if (typeof window !== 'undefined') {
+          window.getSelection?.()?.removeAllRanges?.();
+        }
+        payloadPromise = targetProvider
+          .resolvePayload(rec.id)
+          .then((raw) => enrichLibraryPayload(raw, services?.baseLibraryResolver));
+        payloadPromise.catch(() => {
+          // Handled on canvas handoff; suppress unhandled rejection if drag cancels early
+        });
+        if (typeof document !== 'undefined') {
+          document.body.classList.add('is-dragging-layout');
+        }
+      }
+
+      setDragGhost({
+        name: rec.name,
+        tag,
+        x: ev.clientX + 12,
+        y: ev.clientY + 12,
+      });
+
+      const viewportEl =
+        typeof document !== 'undefined'
+          ? document.querySelector('#stage .viewport-host')
+          : null;
+      if (!viewportEl) return;
+      const rect = viewportEl.getBoundingClientRect();
+      if (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        ev.clientX >= rect.left &&
+        ev.clientX <= rect.right &&
+        ev.clientY >= rect.top &&
+        ev.clientY <= rect.bottom
+      ) {
+        handedOff = true;
+        const pendingPayload = payloadPromise;
+        cleanup();
+        const vx = ev.clientX - rect.left;
+        const vy = ev.clientY - rect.top;
+        if (typeof window !== 'undefined' && window.innerWidth <= 760) {
+          toggleSide(sideOf.library, false);
+        }
+        if (!pendingPayload) return;
+        void (async () => {
+          try {
+            const payload = await pendingPayload;
+            if (
+              unmountedRef.current ||
+              activeEngineRef.current !== targetEngine ||
+              activeTabRef.current?.id !== targetTab.id
+            ) {
+              return;
+            }
+            targetEngine.focusViewport?.(vx, vy);
+            const worldPt = targetEngine.screenToWorldMm?.(vx, vy) ?? undefined;
+            if (targetEngine.id.startsWith('wasm-')) {
+              if (targetTab.kind === 'pcb') {
+                await targetEngine.placeFootprint(payload, worldPt, { interactive: true });
+              } else {
+                await targetEngine.placeSymbol(payload, worldPt, { interactive: true });
+              }
+            } else {
+              setPendingPlacePart(payload);
+              await targetEngine.setTool('place');
+            }
+          } catch (err) {
+            useTaskStore
+              .getState()
+              .pushNotice(err instanceof Error ? err.message : String(err), 'error');
+          }
+        })();
+      }
+    };
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (!isSamePointer(ev) || handedOff) return;
+      cleanup();
+    };
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (!isSamePointer(ev) || handedOff) return;
+      cleanup();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (!dragActive || handedOff) return;
+      if (ev.key === 'Escape' || ev.code === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cleanup();
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (handedOff) return;
+      cleanup();
+    };
+
+    dragCleanupRef.current = cleanup;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('blur', onWindowBlur);
     }
   };
 
@@ -965,32 +1156,13 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
                       key={rec.id}
                       data-part={rec.id}
                       tabIndex={0}
-                      draggable={canPlaceTarget}
                       className={isSelected ? 'selected' : undefined}
                       onClick={() => setSelectedId(rec.id)}
+                      onPointerDown={(e) => handleRowPointerDown(e, rec)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           setSelectedId(rec.id);
-                        }
-                      }}
-                      onDragStart={(e) => {
-                        if (!canPlaceTarget) return;
-                        e.dataTransfer.setData(
-                          PART_MIME,
-                          JSON.stringify({ providerId: rec.providerId, recordId: rec.id }),
-                        );
-                        e.dataTransfer.effectAllowed = 'copy';
-                        isDraggingPartRef.current = true;
-                        if (typeof document !== 'undefined') {
-                          document.body.classList.add('is-dragging-layout');
-                        }
-                      }}
-                      onDragEnd={() => {
-                        if (!isDraggingPartRef.current) return;
-                        isDraggingPartRef.current = false;
-                        if (typeof document !== 'undefined') {
-                          document.body.classList.remove('is-dragging-layout');
                         }
                       }}
                     >
@@ -1119,6 +1291,16 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
           )}
         </section>
       </div>
+      {dragGhost && (
+        <div
+          className="lib-drag-ghost"
+          style={{ left: dragGhost.x, top: dragGhost.y }}
+          aria-hidden="true"
+        >
+          <span>{dragGhost.name}</span>
+          <small>{dragGhost.tag}</small>
+        </div>
+      )}
     </aside>
   );
 };
