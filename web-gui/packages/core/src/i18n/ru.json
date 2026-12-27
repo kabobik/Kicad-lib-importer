@@ -235,7 +235,9 @@
     "manageLibraries": "Управление библиотеками",
     "scopeAll": "Все",
     "scopeProject": "Проект",
-    "scopeGlobal": "Глобальные"
+    "scopeGlobal": "Глобальные",
+    "connectedSourcesGroup": "Подключённые библиотеки",
+    "builtinSourcesGroup": "Встроенные / Демо"
   },
   "appearance": {
     "title": "Внешний вид",
@@ -564,7 +566,7 @@
     "groupByNone": "Список",
     "groupSymbols": "Символы",
     "groupFootprints": "Футпринты",
-    "groupSqlite": "SQLite БД",
+    "groupSqlite": "Базы данных (DBL / SQLite)",
     "groupHttp": "HTTP-библиотеки",
     "groupTables": "Таблицы библиотек",
     "groupOther": "Прочие",

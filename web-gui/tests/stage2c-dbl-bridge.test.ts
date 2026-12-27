@@ -22,13 +22,14 @@ import {
   BaseLibraryRegistry,
   DblBridgeError,
   IndexedDbLibraryCache,
+  SqliteDblLibraryProvider,
   StandardLibraryProvider,
   extractDatabaseFilename,
   parseKicadDblConfig,
   queryRemoteDblViaBridge,
   type FsLibFileLike,
 } from '@kicad-web-gui/providers';
-import { LibraryManagerDialog } from '@kicad-web-gui/ui';
+import { LibraryManagerDialog, LibraryPanel } from '@kicad-web-gui/ui';
 import {
   BridgeValidationError,
   buildPostgresSslConfig,
@@ -594,6 +595,104 @@ describe('Stage 2C: PostgreSQL/MySQL DB-Bridge, Driver Detection, Credential Iso
         (dialogEl.querySelector('[data-lib-format-filter="sqlite"]') as HTMLButtonElement).click();
       });
       expect(dialogEl.querySelector(`tr[data-lib-source-id="${src.id}"]`)).not.toBeNull();
+    });
+
+    it('lists connected PG DBL sources directly in LibraryPanel source dropdown and groups by DB tables', async () => {
+      const payload: DblBridgeQueryResponse = {
+        ok: true,
+        driver: 'postgres',
+        host: 'db.example.internal',
+        port: 54320,
+        database: 'altium_components',
+        tables: [
+          {
+            name: 'Микросхемы',
+            table: 'ics',
+            rowCount: 1,
+            rows: [
+              {
+                id: 'IC-STM32F405',
+                symbol: 'MCU_ST_STM32F4:STM32F405RGTx',
+                footprint: 'Package_QFP:LQFP-64_10x10mm_P0.5mm',
+                mpn: 'STM32F405RGT6',
+                package: 'LQFP-64',
+                voltage: '3.3V',
+                category: 'Microcontrollers',
+                subcategory: 'ARM Cortex-M4',
+                description: 'ARM Cortex-M4 MCU',
+              },
+            ],
+          },
+          {
+            name: 'Резисторы',
+            table: 'resistors',
+            rowCount: 1,
+            rows: [
+              {
+                id: 'RES-10K-0603',
+                symbol: 'Device:R',
+                footprint: 'Resistor_SMD:R_0603_1608Metric',
+                mpn: 'RC0603FR-0710KL',
+                package: '0603',
+                voltage: '75V',
+                category: 'Passives',
+                subcategory: 'Thick Film',
+                description: '10k 1% 0603 resistor',
+              },
+            ],
+          },
+        ],
+        warnings: [],
+      };
+      vi.stubGlobal('fetch', vi.fn(async () => makeJsonResponse(200, payload)));
+
+      const cache = new IndexedDbLibraryCache();
+      const registry = new BaseLibraryRegistry({ cache });
+      const added = await registry.addFilesFromInput([
+        makeTextFile('eda-core.kicad_dbl', EDA_CORE_STYLE_DBL),
+      ]);
+      expect(added).toHaveLength(1);
+      const pgSrc = added[0]!;
+      expect(pgSrc.status).toBe('ready');
+      expect(pgSrc.itemCount).toBe(2);
+
+      useWorkspaceStore.getState().registerServices({
+        engineFactory: (kind) => createEngineAdapter('mock', { kind }),
+        workspaceProviders: [],
+        libraryProviders: [
+          new BaseLibraryProvider(registry, new StandardLibraryProvider(), {
+            includeStandardFallback: false,
+          }),
+          new SqliteDblLibraryProvider(),
+        ],
+        baseLibraryResolver: registry,
+        libraryManager: registry,
+      });
+
+      const container = mountComponent(React.createElement(LibraryPanel));
+      await act(async () => {
+        await flushPromises(6);
+      });
+
+      const selectEl = container.querySelector('.lib-source-select') as HTMLSelectElement | null;
+      expect(selectEl).not.toBeNull();
+      const optionValues = Array.from(selectEl!.options).map((o) => o.value);
+      expect(optionValues).toContain(`source:${pgSrc.id}`);
+
+      const pgOpt = Array.from(selectEl!.options).find((o) => o.value === `source:${pgSrc.id}`);
+      expect(pgOpt?.textContent).toContain('EDA Core Components (2)');
+
+      // Selecting the PG DBL source filters directly to its tables (Микросхемы, Резисторы)
+      await act(async () => {
+        selectEl!.value = `source:${pgSrc.id}`;
+        selectEl!.dispatchEvent(new Event('change', { bubbles: true }));
+        await flushPromises(6);
+      });
+
+      expect(container.textContent).toContain('Микросхемы');
+      expect(container.textContent).toContain('Резисторы');
+      expect(container.textContent).toContain('STM32F405');
+      expect(container.textContent).not.toContain('BAS40');
     });
   });
 

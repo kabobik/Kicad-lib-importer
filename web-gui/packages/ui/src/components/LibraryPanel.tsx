@@ -5,6 +5,7 @@ import type {
   LibraryProvider,
   LibraryRecord,
   LibraryScopeFilter,
+  LibrarySourceConfig,
   LibraryUiProfileSettings,
 } from '@kicad-web-gui/protocol';
 import {
@@ -48,6 +49,16 @@ export interface LibraryPanelProps {
 
 function toSvgDataUri(svg: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+const SOURCE_OPTION_PREFIX = 'source:';
+
+function sourceSelectionRank(src: LibrarySourceConfig): number {
+  if (src.kind === 'sqlite_dbl') return 0;
+  if (src.kind === 'http') return 1;
+  if (src.kind === 'kicad_sym' || src.kind === 'kicad_lib') return 2;
+  if (src.kind === 'kicad_pretty') return 3;
+  return 4;
 }
 
 function pickDefaultProviderId(
@@ -106,21 +117,70 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
     });
   }, [libraryManager]);
 
+  const enabledManagerSources = useMemo<LibrarySourceConfig[]>(() => {
+    void libVersion;
+    if (!libraryManager) return [];
+    return libraryManager
+      .getSources()
+      .filter((s) => s.enabled && (s.itemCount ?? 0) > 0)
+      .sort((a, b) => {
+        const rankDiff = sourceSelectionRank(a) - sourceSelectionRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+      });
+  }, [libraryManager, libVersion]);
+
+  const hasConnectedDbSources = useMemo(
+    () => enabledManagerSources.some((s) => s.kind === 'sqlite_dbl' || s.kind === 'http'),
+    [enabledManagerSources],
+  );
+  const prevHasConnectedDbRef = useRef(hasConnectedDbSources);
+
+  const selectedSourceId = providerId.startsWith(SOURCE_OPTION_PREFIX)
+    ? providerId.slice(SOURCE_OPTION_PREFIX.length)
+    : null;
+
   useEffect(() => {
+    const justConnectedDb = !prevHasConnectedDbRef.current && hasConnectedDbSources;
+    prevHasConnectedDbRef.current = hasConnectedDbSources;
     if (providers.length === 0) return;
+    if (selectedSourceId) {
+      const sourceStillValid = enabledManagerSources.some((s) => s.id === selectedSourceId);
+      if (!sourceStillValid) {
+        const preferred = pickDefaultProviderId(providers, libraryManager);
+        if (preferred && preferred !== providerId) {
+          setProviderId(preferred);
+        }
+      }
+      return;
+    }
     const stillValid = providers.some((p) => p.id === providerId);
-    if (!stillValid || !userSelectedProviderRef.current) {
+    if (
+      !stillValid ||
+      !userSelectedProviderRef.current ||
+      (justConnectedDb && providerId === 'sqlite-dbl')
+    ) {
       const preferred = pickDefaultProviderId(providers, libraryManager);
       if (preferred && preferred !== providerId) {
         setProviderId(preferred);
       }
     }
-  }, [providers, providerId, libraryManager, libVersion]);
+  }, [
+    providers,
+    providerId,
+    selectedSourceId,
+    enabledManagerSources,
+    hasConnectedDbSources,
+    libraryManager,
+    libVersion,
+  ]);
 
-  const activeProvider = useMemo(
-    () => providers.find((p) => p.id === providerId) ?? providers[0] ?? null,
-    [providers, providerId],
-  );
+  const activeProvider = useMemo(() => {
+    if (selectedSourceId) {
+      return providers.find((p) => p.id === 'base-libraries') ?? providers[0] ?? null;
+    }
+    return providers.find((p) => p.id === providerId) ?? providers[0] ?? null;
+  }, [providers, providerId, selectedSourceId]);
 
   const [providerFields, setProviderFields] = useState<LibraryFieldDef[]>([]);
   const [columnOrder, setColumnOrder] = useState<string[]>([]);
@@ -317,18 +377,21 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
   }, [profileLoaded, profileUpdatedAt, fields, providerFields]);
 
   const filteredRecords = useMemo(() => {
-    if (scopeFilter === 'all') return records;
+    const sourceScoped = selectedSourceId
+      ? records.filter((rec) => rec.sourceId === selectedSourceId)
+      : records;
+    if (scopeFilter === 'all') return sourceScoped;
     if (scopeFilter === 'project') {
-      return records.filter((rec) => rec.scope === 'project' || rec.fields.Scope === 'Project');
+      return sourceScoped.filter((rec) => rec.scope === 'project' || rec.fields.Scope === 'Project');
     }
-    return records.filter(
+    return sourceScoped.filter(
       (rec) =>
         rec.scope === 'global' ||
         (rec.scope === undefined &&
           activeProvider?.scope === 'global' &&
           rec.fields.Scope !== 'Project'),
     );
-  }, [records, scopeFilter, activeProvider?.scope]);
+  }, [records, selectedSourceId, scopeFilter, activeProvider?.scope]);
 
   useEffect(() => {
     setSelectedId((prev) =>
@@ -431,17 +494,29 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
   const effectiveGroupBy = useMemo(() => {
     if (groupBy.length === 0) return [];
     if (filteredRecords.length === 0) return groupBy;
-    const valid = groupBy.filter((g) =>
+    let active = groupBy.filter((g) =>
       filteredRecords.some((rec) => Boolean(rec.fields[g]?.trim())),
     );
-    if (valid.length > 0) return valid;
-    const fallback = providerFields
-      .filter((d) => d.groupable)
-      .slice(0, 2)
-      .map((d) => d.id)
-      .filter((g) => filteredRecords.some((rec) => Boolean(rec.fields[g]?.trim())));
-    return fallback.length > 0 ? fallback : groupBy;
-  }, [groupBy, filteredRecords, providerFields]);
+    if (active.length === 0) {
+      active = providerFields
+        .filter((d) => d.groupable)
+        .slice(0, 2)
+        .map((d) => d.id)
+        .filter((g) => filteredRecords.some((rec) => Boolean(rec.fields[g]?.trim())));
+    }
+    if (selectedSourceId && active.length > 1) {
+      // Drop constant wrapper fields (e.g. Kind/Scope) when browsing a single connected source
+      const informative = active.filter((g) => {
+        if (g !== 'Kind' && g !== 'Scope') return true;
+        const distinct = new Set(filteredRecords.map((rec) => rec.fields[g]?.trim() || ''));
+        return distinct.size > 1;
+      });
+      if (informative.length > 0) {
+        active = informative;
+      }
+    }
+    return active.length > 0 ? active : groupBy;
+  }, [groupBy, filteredRecords, providerFields, selectedSourceId]);
 
   const displayedColumns = useMemo(() => {
     const activeCols = columnOrder.filter(
@@ -612,17 +687,45 @@ export const LibraryPanel: React.FC<LibraryPanelProps> = ({ onOpenLibraryManager
             <select
               className="lib-source-select"
               aria-label={t('library.source')}
-              value={activeProvider?.id ?? ''}
+              value={selectedSourceId ? providerId : (activeProvider?.id ?? '')}
               onChange={(e) => {
                 userSelectedProviderRef.current = true;
                 setProviderId(e.target.value);
+                if (scrollRef.current) scrollRef.current.scrollTop = 0;
               }}
             >
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
+              {providers
+                .filter((p) => p.id === 'base-libraries')
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              {enabledManagerSources.length > 0 && (
+                <optgroup label={t('library.connectedSourcesGroup')}>
+                  {enabledManagerSources.map((src) => (
+                    <option
+                      key={`${SOURCE_OPTION_PREFIX}${src.id}`}
+                      value={`${SOURCE_OPTION_PREFIX}${src.id}`}
+                    >
+                      {src.name} ({src.itemCount ?? 0})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {providers.some((p) => p.id !== 'base-libraries') && (
+                <optgroup label={t('library.builtinSourcesGroup')}>
+                  {providers
+                    .filter((p) => p.id !== 'base-libraries')
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.id === 'sqlite-dbl' && hasConnectedDbSources
+                          ? `${p.label} (Demo)`
+                          : p.label}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
             </select>
           )}
           <input

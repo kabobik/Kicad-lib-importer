@@ -4055,18 +4055,26 @@ function matchesLibraryQuery(
   return haystack.includes(q);
 }
 
+export interface BaseLibraryProviderOptions {
+  /** Include built-in demo standard parts in query() results (default true for backwards compatibility). */
+  includeStandardFallback?: boolean;
+}
+
 export class BaseLibraryProvider implements LibraryProvider {
   readonly id = 'base-libraries';
   readonly label = 'KiCad Base Libraries';
   readonly scope = 'global' as const;
 
   private readonly standardProvider: StandardLibraryProvider;
+  private readonly includeStandardFallback: boolean;
 
   constructor(
     private readonly registry: BaseLibraryRegistry,
     standardProvider?: StandardLibraryProvider,
+    options?: BaseLibraryProviderOptions,
   ) {
     this.standardProvider = standardProvider ?? new StandardLibraryProvider();
+    this.includeStandardFallback = options?.includeStandardFallback ?? true;
   }
 
   async listFields(): Promise<LibraryFieldDef[]> {
@@ -4126,35 +4134,37 @@ export class BaseLibraryProvider implements LibraryProvider {
       records.push(rec);
     }
 
-    const stdRecords = await this.standardProvider.query({}, signal);
-    for (const std of stdRecords) {
-      if (std.fields.Scope === 'Project') continue;
-      const fields = cloneFields(std.fields);
-      if (!fields.Kind) {
-        setSafeField(fields, 'Kind', 'Standard');
+    if (this.includeStandardFallback) {
+      const stdRecords = await this.standardProvider.query({}, signal);
+      for (const std of stdRecords) {
+        if (std.fields.Scope === 'Project') continue;
+        const fields = cloneFields(std.fields);
+        if (!fields.Kind) {
+          setSafeField(fields, 'Kind', 'Standard');
+        }
+        if (!fields.Library) {
+          const lib = (std.symbolLibId ?? std.id).split(':')[0] || 'Standard';
+          setSafeField(fields, 'Library', lib);
+        }
+        if (!fields.Folder) {
+          setSafeField(fields, 'Folder', 'Standard');
+        }
+        if (!fields.Scope) {
+          setSafeField(fields, 'Scope', 'Standard');
+        }
+        if (!fields.Value) {
+          setSafeField(fields, 'Value', std.name);
+        }
+        records.push({
+          ...std,
+          providerId: this.id,
+          fields,
+          scope: 'standard',
+          sourceId: 'standard',
+          sourceName: 'Standard',
+          itemKind: 'part',
+        });
       }
-      if (!fields.Library) {
-        const lib = (std.symbolLibId ?? std.id).split(':')[0] || 'Standard';
-        setSafeField(fields, 'Library', lib);
-      }
-      if (!fields.Folder) {
-        setSafeField(fields, 'Folder', 'Standard');
-      }
-      if (!fields.Scope) {
-        setSafeField(fields, 'Scope', 'Standard');
-      }
-      if (!fields.Value) {
-        setSafeField(fields, 'Value', std.name);
-      }
-      records.push({
-        ...std,
-        providerId: this.id,
-        fields,
-        scope: 'standard',
-        sourceId: 'standard',
-        sourceName: 'Standard',
-        itemKind: 'part',
-      });
     }
 
     records.sort((a, b) => {

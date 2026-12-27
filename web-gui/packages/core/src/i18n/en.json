@@ -235,7 +235,9 @@
     "manageLibraries": "Manage Libraries",
     "scopeAll": "All",
     "scopeProject": "Project",
-    "scopeGlobal": "Global"
+    "scopeGlobal": "Global",
+    "connectedSourcesGroup": "Connected Libraries",
+    "builtinSourcesGroup": "Built-in / Demo"
   },
   "appearance": {
     "title": "Appearance",
@@ -564,7 +566,7 @@
     "groupByNone": "Flat",
     "groupSymbols": "Symbols",
     "groupFootprints": "Footprints",
-    "groupSqlite": "SQLite Databases",
+    "groupSqlite": "Databases (DBL / SQLite)",
     "groupHttp": "HTTP Libraries",
     "groupTables": "Library Tables",
     "groupOther": "Other",

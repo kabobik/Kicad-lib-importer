@@ -29,7 +29,6 @@ import {
   IndexedDbProfileProvider,
   LocalDirProfileProvider,
   NewProjectProvider,
-  SqliteDblLibraryProvider,
   StandardLibraryProvider,
   ZipAndFolderFallbackProvider,
   type FsProfileDirectoryHandleLike,
@@ -91,8 +90,6 @@ function createStandaloneServices(
 
   const libraryProviders: LibraryProvider[] = [
     wiring.baseLibraryProvider,
-    new SqliteDblLibraryProvider(),
-    wiring.standardLibraryProvider,
   ];
 
   return {
@@ -141,6 +138,7 @@ export const App: React.FC = () => {
     const baseLibraryProvider = new BaseLibraryProvider(
       baseLibraryRegistry,
       standardLibraryProvider,
+      { includeStandardFallback: false },
     );
 
     let currentProjectVfs: OpenProjectEntry['vfs'] | null = null;
