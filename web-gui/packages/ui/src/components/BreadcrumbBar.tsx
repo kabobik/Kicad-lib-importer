@@ -1,7 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { EditorKind } from '@kicad-web-gui/protocol';
 import { useWorkspaceStore } from '@kicad-web-gui/core';
 import { Icon } from './Icons';
 import { useI18n, useWorkbench } from '../workbench-context';
+
+const EDITOR_BADGE_META: Record<
+  EditorKind,
+  { badge: string; titleKey: string; color: string }
+> = {
+  sch: { badge: 'SCH', titleKey: 'editors.sch', color: 'var(--type-sch)' },
+  pcb: { badge: 'PCB', titleKey: 'editors.pcb', color: 'var(--type-board)' },
+  sym: { badge: 'SYM', titleKey: 'editors.sym', color: 'var(--type-sym)' },
+  fp: { badge: 'FP', titleKey: 'editors.fp', color: 'var(--type-fp)' },
+};
 
 export const BreadcrumbBar: React.FC = () => {
   const { t } = useI18n();
@@ -63,10 +74,33 @@ export const BreadcrumbBar: React.FC = () => {
   const activeLayer = layers.find((l) => l.id === activeLayerId) ?? layers[0];
 
   const zoomPct = Math.round((engineState.status?.zoom ?? 1) * 100);
+  const badgeMeta = EDITOR_BADGE_META[activeTab.kind];
 
   return (
     <div className="crumb-row">
       <div id="breadcrumb" aria-label={activeTab.path}>
+        <span
+          className="editor-kind-badge"
+          data-editor-kind={activeTab.kind}
+          title={t(badgeMeta.titleKey)}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            padding: '1px 6px',
+            borderRadius: 4,
+            border: '1px solid var(--line)',
+            background: 'var(--bar)',
+            color: badgeMeta.color,
+            fontFamily: 'var(--mono)',
+            fontSize: 10,
+            fontWeight: 600,
+            letterSpacing: '0.04em',
+            lineHeight: 1.4,
+            flexShrink: 0,
+          }}
+        >
+          {badgeMeta.badge}
+        </span>
         {crumbs.map((part, idx) => (
           <React.Fragment key={`${part}-${idx}`}>
             {idx > 0 && <Icon name="chevronRight" />}
@@ -141,9 +175,7 @@ export const BreadcrumbBar: React.FC = () => {
           role="menu"
           style={{ left: layerMenuPos.left, top: layerMenuPos.top }}
         >
-          {layers
-            .filter((l) => activeTab.kind !== 'fp' || l.id === 'F.Cu' || l.id === 'F.SilkS' || l.id === 'F.CrtYd')
-            .map((layer) => (
+          {layers.map((layer) => (
               <button
                 key={layer.id}
                 type="button"

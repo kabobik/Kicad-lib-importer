@@ -10,8 +10,29 @@ import {
   useWorkspaceStore,
   type OpenProjectEntry,
 } from '@kicad-web-gui/core';
-import { FileTypeIcon, Icon } from './Icons';
+import { FileTypeIcon, Icon, type IconName } from './Icons';
 import { PanelHeader, useI18n, useWorkbench } from '../workbench-context';
+
+const OUTLINE_KIND_KEYS: Record<string, string> = {
+  component: 'explorer.kinds.component',
+  footprint: 'explorer.kinds.footprint',
+  pin: 'explorer.kinds.pin',
+  pad: 'explorer.kinds.pad',
+  field: 'explorer.kinds.field',
+  text: 'explorer.kinds.text',
+  via: 'explorer.kinds.via',
+  track: 'explorer.kinds.track',
+  wire: 'explorer.kinds.wire',
+};
+
+function outlineItemIcon(kind: string): IconName {
+  const k = kind.toLowerCase();
+  if (k === 'pad') return 'pad';
+  if (k === 'via') return 'via';
+  if (k === 'pin') return 'pin';
+  if (k === 'field' || k === 'text') return 'text';
+  return 'sym';
+}
 
 function basenameOf(path: string): string {
   const idx = path.lastIndexOf('/');
@@ -733,29 +754,30 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({ onPreviewFile, pre
 
         {outlineOpen && (
           <div id="outline-list">
-            {outlineItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                data-object={item.id}
-                className={`outline-item${item.selected ? ' chosen' : ''}`}
-                onClick={() => {
-                  if (activeEngine) {
-                    void activeEngine.select([item.id]);
-                  }
-                }}
-              >
-                <Icon
-                  name={
-                    item.kind.toLowerCase() === 'pad' || item.kind.toLowerCase() === 'via'
-                      ? 'via'
-                      : 'sym'
-                  }
-                />
-                <span className="ref">{item.ref}</span>
-                <span className="item-value">{item.value}</span>
-              </button>
-            ))}
+            {outlineItems.map((item) => {
+              const kindKey = OUTLINE_KIND_KEYS[item.kind.toLowerCase()];
+              const kindLabel = kindKey ? t(kindKey) : item.kind;
+              const displayRef = item.ref || kindLabel;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-object={item.id}
+                  data-kind={item.kind}
+                  title={item.value ? `${kindLabel}: ${displayRef} · ${item.value}` : `${kindLabel}: ${displayRef}`}
+                  className={`outline-item${item.selected ? ' chosen' : ''}`}
+                  onClick={() => {
+                    if (activeEngine) {
+                      void activeEngine.select([item.id]);
+                    }
+                  }}
+                >
+                  <Icon name={outlineItemIcon(item.kind)} />
+                  <span className="ref">{displayRef}</span>
+                  <span className="item-value">{item.value}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>

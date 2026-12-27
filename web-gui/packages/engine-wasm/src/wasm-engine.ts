@@ -568,6 +568,10 @@ export class WasmEngineAdapter implements EngineAdapter {
     value: unknown,
     target?: PropertyTargetKind,
   ): Promise<void> {
+    if (target === 'tool') {
+      await this.setToolParam(fieldId, value);
+      return;
+    }
     const bridge = this.requireBridge();
     const ok = bridge.setPropertyJson(fieldId, JSON.stringify(value), target);
     if (!ok) {
@@ -581,13 +585,23 @@ export class WasmEngineAdapter implements EngineAdapter {
   }
 
   async getToolParams(): Promise<PropertyField[]> {
-    return parseJson<PropertyField[]>(this.requireBridge().getToolParamsJson(), []);
+    return parseJson<PropertyField[]>(
+      this.requireBridge().getToolParamsJson(this.cachedStatus.activeTool),
+      [],
+    );
   }
 
   async setToolParam(fieldId: string, value: unknown): Promise<void> {
     const ok = this.requireBridge().setToolParamJson(fieldId, JSON.stringify(value));
     if (!ok) {
       throw new Error(`KiCad rejected tool parameter update for "${fieldId}".`);
+    }
+    this.refreshCaches();
+    if (fieldId === 'activeLayerId' || fieldId === 'gridVisible' || fieldId === 'gridStepMm') {
+      this.emit('statusChanged', this.cachedStatus);
+      if (fieldId === 'activeLayerId' || fieldId === 'gridVisible') {
+        this.emit('appearanceChanged', { state: await this.getAppearance() });
+      }
     }
     this.emit('propertiesChanged', { context: await this.getProperties('tool') });
   }
@@ -652,6 +666,10 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.refreshCaches();
     this.emit('toolChanged', { tool: this.cachedStatus.activeTool, hint: this.cachedStatus.hint });
     this.emit('statusChanged', this.cachedStatus);
+    const hasSelection = this.cachedOutline.some((item) => item.selected);
+    const preferred: PropertyTargetKind | undefined =
+      toolId !== 'select' && toolId !== 'pan' && !hasSelection ? 'tool' : undefined;
+    this.emit('propertiesChanged', { context: await this.getProperties(preferred) });
   }
 
   async cancelTool(): Promise<void> {
@@ -659,6 +677,7 @@ export class WasmEngineAdapter implements EngineAdapter {
     this.refreshCaches();
     this.emit('toolChanged', { tool: this.cachedStatus.activeTool, hint: this.cachedStatus.hint });
     this.emit('statusChanged', this.cachedStatus);
+    this.emit('propertiesChanged', { context: await this.getProperties() });
   }
 
   async runAction(actionId: string): Promise<void> {

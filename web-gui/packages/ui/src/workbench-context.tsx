@@ -307,10 +307,35 @@ export function useActiveEngineTracker(
       }),
     );
     unsubs.push(
-      engine.on('toolChanged', () => {
-        if (!cancelled) {
-          setSnapshot((prev) => ({ ...prev, status: engine.getStatus() }));
-        }
+      engine.on('toolChanged', ({ tool }) => {
+        if (cancelled) return;
+        const nextStatus = engine.getStatus();
+        setSnapshot((prev) => ({ ...prev, status: nextStatus }));
+        const hasSelection = engine.getOutline().some((item) => item.selected);
+        const isEditingTool = tool !== 'select' && tool !== 'pan';
+        const targetHint: PropertyTargetKind | undefined =
+          isEditingTool && !hasSelection
+            ? 'tool'
+            : preferredTarget === 'tool'
+              ? undefined
+              : preferredTarget;
+        void engine
+          .getProperties(targetHint)
+          .then((context) => {
+            if (cancelled) return;
+            setSnapshot((prev) => {
+              if (isEditingTool && !hasSelection) {
+                return { ...prev, propertyContext: context };
+              }
+              if (!isEditingTool && prev.propertyContext?.target === 'tool') {
+                return { ...prev, propertyContext: context };
+              }
+              return prev;
+            });
+          })
+          .catch(() => {
+            // Ignore transient property refresh errors
+          });
       }),
     );
     unsubs.push(

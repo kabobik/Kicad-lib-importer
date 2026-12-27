@@ -162,7 +162,18 @@ export interface NetItem {
   pins: NetPinRef[];
 }
 
-export type ToolId = 'select' | 'pan' | 'line' | 'via' | 'place' | 'measure';
+export type ToolId =
+  | 'select'
+  | 'pan'
+  | 'line'
+  | 'via'
+  | 'place'
+  | 'rect'
+  | 'circle'
+  | 'text'
+  | 'label'
+  | 'zone'
+  | 'measure';
 
 export interface ToolDef {
   id: ToolId;
@@ -204,7 +215,7 @@ export interface EngineOutlineItem {
   id: string;
   ref: string;
   value: string;
-  kind: string;
+  kind: string; // e.g. 'symbol' | 'footprint' | 'pin' | 'pad' | 'field' | 'text'
   selected: boolean;
 }
 

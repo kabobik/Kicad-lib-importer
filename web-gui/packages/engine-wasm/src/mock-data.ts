@@ -436,8 +436,19 @@ export function createDefaultAppearance(kind: EditorKind, netNames: string[] = [
   if (kind === 'fp') {
     const layers: LayerAppearance[] = [
       { id: 'F.Cu', name: 'Top Copper', color: '#e17e73', visible: true, active: true },
+      { id: 'B.Cu', name: 'Bottom Copper', color: '#729fc8', visible: true, active: false },
       { id: 'F.SilkS', name: 'Top Silkscreen', color: '#c9d9bf', visible: true, active: false },
+      { id: 'B.SilkS', name: 'Bottom Silkscreen', color: '#a5b79c', visible: true, active: false },
+      { id: 'F.Fab', name: 'Top Fabrication', color: '#b8b8b8', visible: true, active: false },
+      { id: 'B.Fab', name: 'Bottom Fabrication', color: '#8f8f8f', visible: true, active: false },
       { id: 'F.CrtYd', name: 'Top Courtyard', color: '#b3a0c4', visible: true, active: false },
+      { id: 'B.CrtYd', name: 'Bottom Courtyard', color: '#8e7ca3', visible: true, active: false },
+      { id: 'F.Mask', name: 'Top Solder Mask', color: '#9c7cc4', visible: true, active: false },
+      { id: 'B.Mask', name: 'Bottom Solder Mask', color: '#5f8799', visible: true, active: false },
+      { id: 'F.Paste', name: 'Top Solder Paste', color: '#c97e7e', visible: true, active: false },
+      { id: 'B.Paste', name: 'Bottom Solder Paste', color: '#6b94ad', visible: true, active: false },
+      { id: 'Edge.Cuts', name: 'Board Outline', color: '#dac485', visible: true, active: false },
+      { id: 'Dwgs.User', name: 'User Drawings', color: '#95a5a6', visible: true, active: false },
     ];
     const objects: ObjectAppearance[] = [
       { id: 'pads', label: 'Pads', visible: true, opacity: 80 },
@@ -2742,6 +2753,10 @@ export function serializeSceneToSExpr(
         makeAtom(model.meta.title || 'Footprint', true),
         makeList('layer', makeAtom('F.Cu', true)),
       );
+  const refLabel = model.labels.find((l) => l.id === 'fp-ref');
+  const valLabel = model.labels.find((l) => l.id === 'fp-val');
+  if (refLabel) upsertPropertyInAst(ast, 'Reference', refLabel.text);
+  if (valLabel) upsertPropertyInAst(ast, 'Value', valLabel.text);
   const padMap = new Map(model.items.filter((i) => i.shape === 'pad').map((p) => [p.uuid, p]));
   const handledPads = new Set<string>();
   let padIdx = 0;

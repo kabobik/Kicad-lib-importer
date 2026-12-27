@@ -48,6 +48,14 @@
     "placePin": "Добавить вывод",
     "placePad": "Добавить площадку",
     "drawWire": "Провести провод",
+    "drawLine": "Нарисовать линию",
+    "drawPolyline": "Нарисовать ломаную",
+    "drawRectangle": "Нарисовать прямоугольник",
+    "drawCircle": "Нарисовать окружность",
+    "placeText": "Добавить текст",
+    "placeLabel": "Метка цепи",
+    "placeJunction": "Добавить узел",
+    "drawZone": "Зона заливки",
     "routeTrack": "Провести дорожку",
     "placeVia": "Переходное отверстие",
     "measureDistance": "Измерить расстояние",
@@ -64,6 +72,19 @@
     "manageLibraries": "Управление библиотеками…",
     "shortcuts": "Сочетания клавиш…",
     "switchLocale": "Переключить язык (EN / RU)"
+  },
+  "tools": {
+    "select": "Выбор",
+    "pan": "Панорама",
+    "line": "Линия",
+    "via": "Переход / узел",
+    "place": "Разместить",
+    "rect": "Прямоугольник",
+    "circle": "Окружность",
+    "text": "Текст",
+    "label": "Метка цепи",
+    "zone": "Зона заливки",
+    "measure": "Измерение"
   },
   "rail": {
     "panels": "Панели",
@@ -111,7 +132,18 @@
       "error": "Ошибка чтения"
     },
     "tableReadError": "Не удалось прочитать таблицу библиотек",
-    "unsavedIndicator": "Есть несохранённые изменения"
+    "unsavedIndicator": "Есть несохранённые изменения",
+    "kinds": {
+      "component": "Компонент",
+      "footprint": "Футпринт",
+      "pin": "Вывод",
+      "pad": "Площадка",
+      "field": "Поле",
+      "text": "Текст",
+      "via": "Переходное отверстие",
+      "track": "Дорожка",
+      "wire": "Провод"
+    }
   },
   "properties": {
     "title": "Свойства",
@@ -138,7 +170,46 @@
     "angle": "Поворот",
     "workingLayer": "Рабочий слой · {layer}",
     "hintSelectStartPoint": "Укажите начальную точку.",
-    "hintSelectPlacePoint": "Укажите точку размещения."
+    "hintSelectPlacePoint": "Укажите точку размещения.",
+    "toolParameters": "Параметры инструмента",
+    "toolParam": {
+      "activeLayerId": "Рабочий слой",
+      "trackWidthMm": "Ширина дорожки",
+      "viaDiameterMm": "Диаметр переходного",
+      "viaDrillMm": "Сверловка переходного",
+      "routerMode": "Режим трассировщика",
+      "lineWidthMm": "Толщина линии",
+      "gridStepMm": "Шаг сетки",
+      "gridVisible": "Показывать сетку",
+      "padType": "Тип площадки",
+      "padShape": "Форма площадки",
+      "padSizeXMm": "Ширина площадки",
+      "padSizeYMm": "Высота площадки",
+      "padDrillMm": "Сверловка площадки",
+      "padRoundRectRatio": "Скругление углов",
+      "wireAngleMode": "Угол проводов",
+      "defaultTextSizeMm": "Размер текста",
+      "pinLengthMm": "Длина вывода",
+      "pinNameSizeMm": "Размер имени вывода",
+      "pinNumberSizeMm": "Размер номера вывода",
+      "snapToGrid": "Привязка к сетке",
+      "wireWidthMm": "Толщина провода"
+    },
+    "toolChoice": {
+      "highlight": "Подсветка коллизий",
+      "shove": "Раздвигание",
+      "walkaround": "Обход препятствий",
+      "smd": "SMD",
+      "thru_hole": "Сквозная",
+      "np_thru_hole": "Неметаллизированная",
+      "rect": "Прямоугольник",
+      "roundrect": "Скруглённый прямоугольник",
+      "circle": "Круг",
+      "oval": "Овал",
+      "90": "90°",
+      "45": "45°",
+      "free": "Произвольный"
+    }
   },
   "library": {
     "title": "Библиотека",

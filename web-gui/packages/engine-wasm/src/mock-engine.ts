@@ -72,7 +72,20 @@ interface ToolParamsState {
   trackWidthMm: number;
   viaDiameterMm: number;
   viaDrillMm: number;
+  routerMode: 'highlight' | 'shove' | 'walkaround';
+  lineWidthMm: number;
+  padType: 'smd' | 'thru_hole' | 'np_thru_hole';
+  padShape: 'rect' | 'roundrect' | 'circle' | 'oval';
+  padSizeXMm: number;
+  padSizeYMm: number;
+  padDrillMm: number;
+  padRoundRectRatio: number;
+  wireAngleMode: '90' | '45' | 'free';
+  defaultTextSizeMm: number;
   wireWidthMm: number;
+  pinLengthMm: number;
+  pinNameSizeMm: number;
+  pinNumberSizeMm: number;
   snapToGrid: boolean;
 }
 
@@ -156,7 +169,20 @@ export class MockEngineAdapter implements EngineAdapter {
     trackWidthMm: 0.25,
     viaDiameterMm: 0.6,
     viaDrillMm: 0.3,
+    routerMode: 'walkaround',
+    lineWidthMm: 0.16,
+    padType: 'smd',
+    padShape: 'roundrect',
+    padSizeXMm: 1.5,
+    padSizeYMm: 0.8,
+    padDrillMm: 0,
+    padRoundRectRatio: 25,
+    wireAngleMode: '90',
+    defaultTextSizeMm: 1.27,
     wireWidthMm: 0.16,
+    pinLengthMm: 2.54,
+    pinNameSizeMm: 1.27,
+    pinNumberSizeMm: 1.27,
     snapToGrid: true,
   };
 
@@ -840,9 +866,23 @@ export class MockEngineAdapter implements EngineAdapter {
     switch (tool) {
       case 'select': return 'Select';
       case 'pan': return 'Pan';
-      case 'line': return this._kind === 'pcb' ? 'Route Track' : 'Draw Wire';
-      case 'via': return 'Place Via';
-      case 'place': return this.pendingPlaceLabel || 'Place Component';
+      case 'line':
+        if (this._kind === 'pcb') return 'Route Track';
+        if (this._kind === 'sym') return 'Draw Polyline';
+        if (this._kind === 'fp') return 'Draw Line';
+        return 'Draw Wire';
+      case 'via': return this._kind === 'sch' ? 'Junction' : 'Place Via';
+      case 'place':
+        if (this.pendingPlaceLabel) return this.pendingPlaceLabel;
+        if (this._kind === 'sym') return 'Add Pin';
+        if (this._kind === 'fp') return 'Add Pad';
+        if (this._kind === 'pcb') return 'Place Footprint';
+        return 'Place Symbol';
+      case 'rect': return 'Draw Rectangle';
+      case 'circle': return 'Draw Circle';
+      case 'text': return this._kind === 'sym' || this._kind === 'fp' ? 'Add Text' : 'Text';
+      case 'label': return 'Net Label';
+      case 'zone': return 'Filled Zone';
       case 'measure': return 'Measure Distance';
     }
   }
@@ -964,6 +1004,44 @@ export class MockEngineAdapter implements EngineAdapter {
   getOutline(): EngineOutlineItem[] {
     const model = this.currentModel();
     const node = this.currentNode();
+    if (this._kind === 'sym') {
+      const out: EngineOutlineItem[] = model.items.map((it) => ({
+        id: it.id,
+        ref: resolveItemRefForInstance(it, this.activeInstancePath, node),
+        value: it.value,
+        kind: it.shape === 'pin' ? 'pin' : it.shape === 'symbolBody' ? 'field' : it.kind,
+        selected: this.selectedIds.includes(it.id),
+      }));
+      for (const lbl of model.labels) {
+        out.push({
+          id: lbl.id,
+          ref: lbl.layer || 'Text',
+          value: lbl.text,
+          kind: 'text',
+          selected: this.selectedIds.includes(lbl.id),
+        });
+      }
+      return out;
+    }
+    if (this._kind === 'fp') {
+      const out: EngineOutlineItem[] = model.items.map((it) => ({
+        id: it.id,
+        ref: resolveItemRefForInstance(it, this.activeInstancePath, node),
+        value: it.value,
+        kind: it.shape === 'pad' ? 'pad' : it.kind,
+        selected: this.selectedIds.includes(it.id),
+      }));
+      for (const lbl of model.labels) {
+        out.push({
+          id: lbl.id,
+          ref: lbl.id === 'fp-ref' ? 'Reference' : lbl.id === 'fp-val' ? 'Value' : (lbl.layer || 'Text'),
+          value: lbl.text,
+          kind: lbl.id === 'fp-ref' || lbl.id === 'fp-val' ? 'field' : 'text',
+          selected: this.selectedIds.includes(lbl.id),
+        });
+      }
+      return out;
+    }
     return model.items.map((it) => ({
       id: it.id,
       ref: resolveItemRefForInstance(it, this.activeInstancePath, node),
@@ -994,7 +1072,7 @@ export class MockEngineAdapter implements EngineAdapter {
       alternateTargets.push({ target: 'selection', label: selectionLabel });
     }
 
-    const toolActive = ['line', 'via', 'place'].includes(this.activeTool);
+    const toolActive = this.activeTool !== 'select' && this.activeTool !== 'pan';
     if (toolActive) {
       alternateTargets.push({ target: 'tool', label: this.defaultToolHint(this.activeTool) });
     }
@@ -1282,6 +1360,9 @@ export class MockEngineAdapter implements EngineAdapter {
   }
 
   async getToolParams(): Promise<PropertyField[]> {
+    if (this.activeTool === 'select' || this.activeTool === 'pan') {
+      return [];
+    }
     const fields: PropertyField[] = [];
     if (this._kind === 'pcb') {
       fields.push(
@@ -1290,9 +1371,7 @@ export class MockEngineAdapter implements EngineAdapter {
           label: 'Active Layer',
           kind: 'enum',
           value: this.appearance.activeLayerId ?? 'F.Cu',
-          choices: this.appearance.layers
-            .filter((l) => l.id === 'F.Cu' || l.id === 'B.Cu')
-            .map((l) => ({ value: l.id, label: `${l.id} · ${l.name}` })),
+          choices: this.appearance.layers.map((l) => ({ value: l.id, label: `${l.id} · ${l.name}` })),
         },
         {
           id: 'trackWidthMm',
@@ -1311,8 +1390,8 @@ export class MockEngineAdapter implements EngineAdapter {
           value: this.toolParams.viaDiameterMm,
           unit: 'mm',
           step: 0.05,
-          min: 0.2,
-          max: 5,
+          min: 0.1,
+          max: 10,
         },
         {
           id: 'viaDrillMm',
@@ -1321,34 +1400,251 @@ export class MockEngineAdapter implements EngineAdapter {
           value: this.toolParams.viaDrillMm,
           unit: 'mm',
           step: 0.05,
-          min: 0.1,
-          max: 3,
+          min: 0.05,
+          max: 9.5,
+        },
+        {
+          id: 'routerMode',
+          label: 'Router Mode',
+          kind: 'enum',
+          value: this.toolParams.routerMode,
+          choices: [
+            { value: 'highlight', label: 'Highlight Collisions' },
+            { value: 'shove', label: 'Shove' },
+            { value: 'walkaround', label: 'Walk Around' },
+          ],
+        },
+        {
+          id: 'lineWidthMm',
+          label: 'Line Width',
+          kind: 'unit',
+          value: this.toolParams.lineWidthMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.01,
+          max: 5,
         },
       );
-    } else if (this._kind === 'sch') {
-      fields.push({
-        id: 'wireWidthMm',
-        label: 'Wire Thickness',
+    } else if (this._kind === 'fp') {
+      fields.push(
+        {
+          id: 'activeLayerId',
+          label: 'Active Layer',
+          kind: 'enum',
+          value: this.appearance.activeLayerId ?? 'F.Cu',
+          choices: this.appearance.layers.map((l) => ({ value: l.id, label: `${l.id} · ${l.name}` })),
+        },
+        {
+          id: 'padType',
+          label: 'Pad Type',
+          kind: 'enum',
+          value: this.toolParams.padType,
+          choices: [
+            { value: 'smd', label: 'SMD' },
+            { value: 'thru_hole', label: 'Through-Hole' },
+            { value: 'np_thru_hole', label: 'NPTH' },
+          ],
+        },
+        {
+          id: 'padShape',
+          label: 'Pad Shape',
+          kind: 'enum',
+          value: this.toolParams.padShape,
+          choices: [
+            { value: 'rect', label: 'Rectangle' },
+            { value: 'roundrect', label: 'Rounded Rectangle' },
+            { value: 'circle', label: 'Circle' },
+            { value: 'oval', label: 'Oval' },
+          ],
+        },
+        {
+          id: 'padSizeXMm',
+          label: 'Pad Size X',
+          kind: 'unit',
+          value: this.toolParams.padSizeXMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.05,
+          max: 50,
+        },
+        {
+          id: 'padSizeYMm',
+          label: 'Pad Size Y',
+          kind: 'unit',
+          value: this.toolParams.padSizeYMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.05,
+          max: 50,
+        },
+        {
+          id: 'padDrillMm',
+          label: 'Pad Drill',
+          kind: 'unit',
+          value: this.toolParams.padDrillMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0,
+          max: 50,
+        },
+        {
+          id: 'padRoundRectRatio',
+          label: 'RoundRect Radius',
+          kind: 'number',
+          value: this.toolParams.padRoundRectRatio,
+          unit: '%',
+          step: 1,
+          min: 0,
+          max: 50,
+        },
+        {
+          id: 'lineWidthMm',
+          label: 'Line Width',
+          kind: 'unit',
+          value: this.toolParams.lineWidthMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.01,
+          max: 5,
+        },
+      );
+    } else if (this._kind === 'sym') {
+      fields.push(
+        {
+          id: 'pinLengthMm',
+          label: 'Pin Length',
+          kind: 'unit',
+          value: this.toolParams.pinLengthMm,
+          unit: 'mm',
+          step: 0.25,
+          min: 0.25,
+          max: 25,
+        },
+        {
+          id: 'pinNameSizeMm',
+          label: 'Pin Name Size',
+          kind: 'unit',
+          value: this.toolParams.pinNameSizeMm,
+          unit: 'mm',
+          step: 0.1,
+          min: 0.2,
+          max: 10,
+        },
+        {
+          id: 'pinNumberSizeMm',
+          label: 'Pin Number Size',
+          kind: 'unit',
+          value: this.toolParams.pinNumberSizeMm,
+          unit: 'mm',
+          step: 0.1,
+          min: 0.2,
+          max: 10,
+        },
+        {
+          id: 'lineWidthMm',
+          label: 'Line Width',
+          kind: 'unit',
+          value: this.toolParams.lineWidthMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0,
+          max: 5,
+        },
+        {
+          id: 'defaultTextSizeMm',
+          label: 'Default Text Size',
+          kind: 'unit',
+          value: this.toolParams.defaultTextSizeMm,
+          unit: 'mm',
+          step: 0.1,
+          min: 0.2,
+          max: 20,
+        },
+      );
+    } else {
+      // 'sch'
+      fields.push(
+        {
+          id: 'wireAngleMode',
+          label: 'Wire Angle Mode',
+          kind: 'enum',
+          value: this.toolParams.wireAngleMode,
+          choices: [
+            { value: '90', label: '90°' },
+            { value: '45', label: '45°' },
+            { value: 'free', label: 'Free Angle' },
+          ],
+        },
+        {
+          id: 'defaultTextSizeMm',
+          label: 'Default Text Size',
+          kind: 'unit',
+          value: this.toolParams.defaultTextSizeMm,
+          unit: 'mm',
+          step: 0.1,
+          min: 0.2,
+          max: 20,
+        },
+        {
+          id: 'lineWidthMm',
+          label: 'Line Width',
+          kind: 'unit',
+          value: this.toolParams.lineWidthMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.05,
+          max: 5,
+        },
+        {
+          id: 'wireWidthMm',
+          label: 'Wire Thickness',
+          kind: 'unit',
+          value: this.toolParams.wireWidthMm,
+          unit: 'mm',
+          step: 0.05,
+          min: 0.05,
+          max: 5,
+        },
+      );
+    }
+    fields.push(
+      {
+        id: 'gridStepMm',
+        label: 'Grid Step',
         kind: 'unit',
-        value: this.toolParams.wireWidthMm,
+        value: this.gridStepMm,
         unit: 'mm',
         step: 0.05,
-        min: 0.05,
-        max: 2,
-      });
-    }
-    fields.push({
-      id: 'snapToGrid',
-      label: 'Snap to Grid',
-      kind: 'boolean',
-      value: this.toolParams.snapToGrid,
-    });
+        min: this._kind === 'sch' || this._kind === 'sym' ? 0.05 : 0.01,
+        max: 25,
+      },
+      {
+        id: 'gridVisible',
+        label: 'Show Grid',
+        kind: 'boolean',
+        value: this.gridVisible,
+      },
+    );
     return fields;
   }
 
   async setToolParam(fieldId: string, value: unknown): Promise<void> {
     if (fieldId === 'activeLayerId') {
       await this.setActiveLayer(String(value));
+      this.emit('propertiesChanged', { context: await this.getProperties('tool') });
+      return;
+    }
+    if (fieldId === 'gridVisible') {
+      this.setGrid(Boolean(value), this.gridStepMm);
+      this.emit('propertiesChanged', { context: await this.getProperties('tool') });
+      return;
+    }
+    if (fieldId === 'gridStepMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) {
+        this.setGrid(this.gridVisible, n);
+      }
+      this.emit('propertiesChanged', { context: await this.getProperties('tool') });
       return;
     }
     if (fieldId === 'trackWidthMm') {
@@ -1360,9 +1656,69 @@ export class MockEngineAdapter implements EngineAdapter {
     } else if (fieldId === 'viaDrillMm') {
       const n = Number(value);
       if (Number.isFinite(n) && n > 0) this.toolParams.viaDrillMm = n;
+    } else if (fieldId === 'routerMode') {
+      const mode = String(value);
+      if (mode === 'highlight' || mode === 'shove' || mode === 'walkaround') {
+        this.toolParams.routerMode = mode;
+      }
+    } else if (fieldId === 'lineWidthMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0) {
+        this.toolParams.lineWidthMm = n;
+        if (this._kind === 'sch' && n > 0) this.toolParams.wireWidthMm = n;
+      }
     } else if (fieldId === 'wireWidthMm') {
       const n = Number(value);
-      if (Number.isFinite(n) && n > 0) this.toolParams.wireWidthMm = n;
+      if (Number.isFinite(n) && n > 0) {
+        this.toolParams.wireWidthMm = n;
+        this.toolParams.lineWidthMm = n;
+      }
+    } else if (fieldId === 'padType') {
+      const pt = String(value);
+      if (pt === 'smd' || pt === 'thru_hole' || pt === 'np_thru_hole') {
+        this.toolParams.padType = pt;
+        if (pt === 'smd') {
+          this.toolParams.padDrillMm = 0;
+        } else if (this.toolParams.padDrillMm <= 0) {
+          this.toolParams.padDrillMm = 0.8;
+        }
+      }
+    } else if (fieldId === 'padShape') {
+      const ps = String(value);
+      if (ps === 'rect' || ps === 'roundrect' || ps === 'circle' || ps === 'oval') {
+        this.toolParams.padShape = ps;
+      }
+    } else if (fieldId === 'padSizeXMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.padSizeXMm = n;
+    } else if (fieldId === 'padSizeYMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.padSizeYMm = n;
+    } else if (fieldId === 'padDrillMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0) this.toolParams.padDrillMm = n;
+    } else if (fieldId === 'padRoundRectRatio') {
+      const n = Number(value);
+      if (Number.isFinite(n)) {
+        this.toolParams.padRoundRectRatio = Math.max(0, Math.min(50, n));
+      }
+    } else if (fieldId === 'wireAngleMode') {
+      const wm = String(value);
+      if (wm === '90' || wm === '45' || wm === 'free') {
+        this.toolParams.wireAngleMode = wm;
+      }
+    } else if (fieldId === 'defaultTextSizeMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.defaultTextSizeMm = n;
+    } else if (fieldId === 'pinLengthMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.pinLengthMm = n;
+    } else if (fieldId === 'pinNameSizeMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.pinNameSizeMm = n;
+    } else if (fieldId === 'pinNumberSizeMm') {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) this.toolParams.pinNumberSizeMm = n;
     } else if (fieldId === 'snapToGrid') {
       this.toolParams.snapToGrid = Boolean(value);
     }
@@ -1446,48 +1802,53 @@ export class MockEngineAdapter implements EngineAdapter {
   // ==========================================================================
 
   getAvailableTools(): ToolDef[] {
-    const tools: ToolDef[] = [
+    const nav: ToolDef[] = [
       { id: 'select', label: 'Select', shortcut: 'Esc', icon: 'cursor', group: 'nav' },
       { id: 'pan', label: 'Pan', shortcut: 'H', icon: 'hand', group: 'nav' },
     ];
-    if (this._kind === 'sch' || this._kind === 'pcb') {
-      tools.push({
-        id: 'line',
-        label: this._kind === 'pcb' ? 'Route Track' : 'Draw Wire',
-        shortcut: this._kind === 'pcb' ? 'X' : 'W',
-        icon: 'route',
-        group: 'edit',
-      });
+    if (this._kind === 'sch') {
+      return [
+        ...nav,
+        { id: 'line', label: 'Draw Wire', shortcut: 'W', icon: 'route', group: 'edit' },
+        { id: 'via', label: 'Junction', shortcut: 'J', icon: 'via', group: 'edit' },
+        { id: 'label', label: 'Net Label', shortcut: 'L', icon: 'label', group: 'edit' },
+        { id: 'place', label: 'Place Symbol', shortcut: 'A', icon: 'sym', group: 'edit' },
+        { id: 'text', label: 'Text', shortcut: 'T', icon: 'text', group: 'edit' },
+        { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+      ];
     }
-    tools.push({
-      id: 'place',
-      label:
-        this._kind === 'sym'
-          ? 'Add Pin'
-          : this._kind === 'fp'
-            ? 'Add Pad'
-            : 'Place Component',
-      shortcut: 'A',
-      icon: this._kind === 'sym' ? 'pin' : this._kind === 'fp' ? 'fp' : 'sym',
-      group: 'edit',
-    });
     if (this._kind === 'pcb') {
-      tools.push({
-        id: 'via',
-        label: 'Place Via',
-        shortcut: 'V',
-        icon: 'via',
-        group: 'edit',
-      });
+      return [
+        ...nav,
+        { id: 'line', label: 'Route Track', shortcut: 'X', icon: 'route', group: 'edit' },
+        { id: 'via', label: 'Place Via', shortcut: 'V', icon: 'via', group: 'edit' },
+        { id: 'zone', label: 'Filled Zone', shortcut: 'Ctrl+Shift+Z', icon: 'zone', group: 'edit' },
+        { id: 'place', label: 'Place Footprint', shortcut: 'A', icon: 'fp', group: 'edit' },
+        { id: 'text', label: 'Text', shortcut: 'Ctrl+Shift+T', icon: 'text', group: 'edit' },
+        { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+      ];
     }
-    tools.push({
-      id: 'measure',
-      label: 'Measure',
-      shortcut: 'M',
-      icon: 'ruler',
-      group: 'inspect',
-    });
-    return tools;
+    if (this._kind === 'sym') {
+      return [
+        ...nav,
+        { id: 'place', label: 'Add Pin', shortcut: 'P', icon: 'pin', group: 'edit' },
+        { id: 'line', label: 'Draw Polyline', shortcut: 'L', icon: 'route', group: 'edit' },
+        { id: 'rect', label: 'Draw Rectangle', icon: 'rect', group: 'edit' },
+        { id: 'circle', label: 'Draw Circle', icon: 'circle', group: 'edit' },
+        { id: 'text', label: 'Add Text', shortcut: 'T', icon: 'text', group: 'edit' },
+        { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+      ];
+    }
+    // 'fp'
+    return [
+      ...nav,
+      { id: 'place', label: 'Add Pad', shortcut: 'P', icon: 'pad', group: 'edit' },
+      { id: 'line', label: 'Draw Line', shortcut: 'L', icon: 'route', group: 'edit' },
+      { id: 'rect', label: 'Draw Rectangle', icon: 'rect', group: 'edit' },
+      { id: 'circle', label: 'Draw Circle', icon: 'circle', group: 'edit' },
+      { id: 'text', label: 'Add Text', shortcut: 'T', icon: 'text', group: 'edit' },
+      { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+    ];
   }
 
   async setTool(toolId: ToolId): Promise<void> {

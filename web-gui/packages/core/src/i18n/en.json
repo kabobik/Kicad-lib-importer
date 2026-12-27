@@ -48,6 +48,14 @@
     "placePin": "Add Pin",
     "placePad": "Add Pad",
     "drawWire": "Draw Wire",
+    "drawLine": "Draw Line",
+    "drawPolyline": "Draw Polyline",
+    "drawRectangle": "Draw Rectangle",
+    "drawCircle": "Draw Circle",
+    "placeText": "Add Text",
+    "placeLabel": "Net Label",
+    "placeJunction": "Place Junction",
+    "drawZone": "Filled Zone",
     "routeTrack": "Route Track",
     "placeVia": "Place Via",
     "measureDistance": "Measure Distance",
@@ -64,6 +72,19 @@
     "manageLibraries": "Manage Libraries…",
     "shortcuts": "Keyboard Shortcuts…",
     "switchLocale": "Switch Language (EN / RU)"
+  },
+  "tools": {
+    "select": "Select",
+    "pan": "Pan",
+    "line": "Draw Line",
+    "via": "Via / Junction",
+    "place": "Place",
+    "rect": "Draw Rectangle",
+    "circle": "Draw Circle",
+    "text": "Add Text",
+    "label": "Net Label",
+    "zone": "Filled Zone",
+    "measure": "Measure Distance"
   },
   "rail": {
     "panels": "Panels",
@@ -111,7 +132,18 @@
       "error": "Read error"
     },
     "tableReadError": "Failed to read library table",
-    "unsavedIndicator": "Unsaved changes"
+    "unsavedIndicator": "Unsaved changes",
+    "kinds": {
+      "component": "Component",
+      "footprint": "Footprint",
+      "pin": "Pin",
+      "pad": "Pad",
+      "field": "Field",
+      "text": "Text",
+      "via": "Via",
+      "track": "Track",
+      "wire": "Wire"
+    }
   },
   "properties": {
     "title": "Properties",
@@ -138,7 +170,46 @@
     "angle": "Rotation",
     "workingLayer": "Working layer · {layer}",
     "hintSelectStartPoint": "Click to set start point.",
-    "hintSelectPlacePoint": "Click to place object."
+    "hintSelectPlacePoint": "Click to place object.",
+    "toolParameters": "Tool Parameters",
+    "toolParam": {
+      "activeLayerId": "Active Layer",
+      "trackWidthMm": "Track Width",
+      "viaDiameterMm": "Via Diameter",
+      "viaDrillMm": "Via Drill",
+      "routerMode": "Router Mode",
+      "lineWidthMm": "Line Width",
+      "gridStepMm": "Grid Step",
+      "gridVisible": "Show Grid",
+      "padType": "Pad Type",
+      "padShape": "Pad Shape",
+      "padSizeXMm": "Pad Width",
+      "padSizeYMm": "Pad Height",
+      "padDrillMm": "Pad Drill",
+      "padRoundRectRatio": "Corner Radius",
+      "wireAngleMode": "Wire Angle",
+      "defaultTextSizeMm": "Text Size",
+      "pinLengthMm": "Pin Length",
+      "pinNameSizeMm": "Pin Name Size",
+      "pinNumberSizeMm": "Pin Number Size",
+      "snapToGrid": "Snap to Grid",
+      "wireWidthMm": "Wire Width"
+    },
+    "toolChoice": {
+      "highlight": "Highlight collisions",
+      "shove": "Shove",
+      "walkaround": "Walk around",
+      "smd": "SMD",
+      "thru_hole": "Through-hole",
+      "np_thru_hole": "NPTH",
+      "rect": "Rectangle",
+      "roundrect": "Rounded rect",
+      "circle": "Circle",
+      "oval": "Oval",
+      "90": "90°",
+      "45": "45°",
+      "free": "Free angle"
+    }
   },
   "library": {
     "title": "Library",

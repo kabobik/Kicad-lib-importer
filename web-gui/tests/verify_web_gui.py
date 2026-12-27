@@ -271,6 +271,7 @@ def verify_structure_and_json() -> list[str]:
         "packages/ui/src/styles/tokens.css",
         "packages/ui/src/styles/workbench.css",
         "engine/bridge/kicad_web_profile.h",
+        "engine/bridge/kicad_web_tool_params.h",
         "docs/profile-provider.md",
         "apps/web/package.json",
         "apps/web/tsconfig.json",
@@ -290,6 +291,7 @@ def verify_structure_and_json() -> list[str]:
         "tests/stage2b-profile.test.ts",
         "tests/stage2c-libraries-ux.test.ts",
         "tests/stage2c-all-formats.test.ts",
+        "tests/stage2d-toolparams-editors.test.ts",
         "tests/verify_web_gui.py",
     ]
     for rel in required_files:

@@ -40,7 +40,13 @@ export type IconName =
   | 'angle'
   | 'saved'
   | 'place'
-  | 'measure';
+  | 'measure'
+  | 'rect'
+  | 'circle'
+  | 'text'
+  | 'label'
+  | 'zone'
+  | 'pad';
 
 const ICON_PATHS: Record<IconName, string> = {
   brand: 'M4 5v14 M5 14l9-9 M9 10l8 9 M15 5h4 M17 19h3',
@@ -85,6 +91,12 @@ const ICON_PATHS: Record<IconName, string> = {
   angle: 'M4 19h16M4 19L16 5 M12 19q0-4-3-6',
   saved: 'M3 4h14l4 4v12H3z M7 4v6h9V4 M7 20v-6h10v6',
   place: 'M6 6h12v12H6z M3 9h3m-3 6h3m12-6h3m-3 6h3 M9 3v3m6-3v3m-6 12v3m6-3v3',
+  rect: 'M4 6h16v12H4z',
+  circle: 'M19 12a7 7 0 1 1-14 0a7 7 0 1 1 14 0',
+  text: 'M5 6h14 M12 6v13 M9 19h6',
+  label: 'M3 12l4-5h12v10H7z M9 12h6',
+  zone: 'M4 5h16v14H4z M4 11l6-6 M4 17l12-12 M8 19l12-12 M14 19l6-6',
+  pad: 'M6 5h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0',
 };
 
 export interface IconProps {

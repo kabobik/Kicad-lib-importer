@@ -4,6 +4,46 @@ import { useLayoutStore, useWorkspaceStore } from '@kicad-web-gui/core';
 import { Icon, type IconName } from './Icons';
 import { PanelHeader, useI18n, useWorkbench } from '../workbench-context';
 
+const TOOL_PARAM_LABEL_KEYS: Record<string, string> = {
+  activeLayerId: 'properties.toolParam.activeLayerId',
+  trackWidthMm: 'properties.toolParam.trackWidthMm',
+  viaDiameterMm: 'properties.toolParam.viaDiameterMm',
+  viaDrillMm: 'properties.toolParam.viaDrillMm',
+  routerMode: 'properties.toolParam.routerMode',
+  lineWidthMm: 'properties.toolParam.lineWidthMm',
+  gridStepMm: 'properties.toolParam.gridStepMm',
+  gridVisible: 'properties.toolParam.gridVisible',
+  padType: 'properties.toolParam.padType',
+  padShape: 'properties.toolParam.padShape',
+  padSizeXMm: 'properties.toolParam.padSizeXMm',
+  padSizeYMm: 'properties.toolParam.padSizeYMm',
+  padDrillMm: 'properties.toolParam.padDrillMm',
+  padRoundRectRatio: 'properties.toolParam.padRoundRectRatio',
+  wireAngleMode: 'properties.toolParam.wireAngleMode',
+  defaultTextSizeMm: 'properties.toolParam.defaultTextSizeMm',
+  pinLengthMm: 'properties.toolParam.pinLengthMm',
+  pinNameSizeMm: 'properties.toolParam.pinNameSizeMm',
+  pinNumberSizeMm: 'properties.toolParam.pinNumberSizeMm',
+  snapToGrid: 'properties.toolParam.snapToGrid',
+  wireWidthMm: 'properties.toolParam.wireWidthMm',
+};
+
+const TOOL_PARAM_CHOICE_KEYS: Record<string, string> = {
+  highlight: 'properties.toolChoice.highlight',
+  shove: 'properties.toolChoice.shove',
+  walkaround: 'properties.toolChoice.walkaround',
+  smd: 'properties.toolChoice.smd',
+  thru_hole: 'properties.toolChoice.thru_hole',
+  np_thru_hole: 'properties.toolChoice.np_thru_hole',
+  rect: 'properties.toolChoice.rect',
+  roundrect: 'properties.toolChoice.roundrect',
+  circle: 'properties.toolChoice.circle',
+  oval: 'properties.toolChoice.oval',
+  '90': 'properties.toolChoice.90',
+  '45': 'properties.toolChoice.45',
+  free: 'properties.toolChoice.free',
+};
+
 function mapIconKind(iconKind?: string): IconName {
   if (!iconKind) return 'sym';
   const k = iconKind.toLowerCase();
@@ -11,9 +51,16 @@ function mapIconKind(iconKind?: string): IconName {
   if (k === 'sch') return 'sch';
   if (k === 'sym') return 'sym';
   if (k === 'fp' || k === 'footprint') return 'fp';
-  if (k === 'pad' || k === 'via') return 'via';
+  if (k === 'pad') return 'pad';
+  if (k === 'via') return 'via';
   if (k === 'pin') return 'pin';
   if (k === 'line' || k === 'track' || k === 'wire') return 'route';
+  if (k === 'rect') return 'rect';
+  if (k === 'circle') return 'circle';
+  if (k === 'text' || k === 'field') return 'text';
+  if (k === 'label') return 'label';
+  if (k === 'zone') return 'zone';
+  if (k === 'place') return 'place';
   if (k === 'measure') return 'ruler';
   if (k === 'pan') return 'hand';
   if (k === 'select') return 'cursor';
@@ -26,7 +73,6 @@ export const PropertiesPanel: React.FC = () => {
     activeTab,
     activeEngine,
     engineState,
-    preferredPropertyTarget,
     setPreferredPropertyTarget,
     refreshEngineSnapshot,
   } = useWorkbench();
@@ -49,11 +95,18 @@ export const PropertiesPanel: React.FC = () => {
     if (group.id === 'position') return t('properties.groupPosition');
     if (group.id === 'attributes') return t('properties.groupAttributes');
     if (group.id === 'document') return t('properties.document');
-    if (group.id === 'tool') return t('properties.tool');
+    if (group.id === 'tool') return t('properties.toolParameters');
     return group.label;
   };
 
   const fieldLabel = (field: PropertyField): string => {
+    if (ctx?.target === 'tool') {
+      const key = TOOL_PARAM_LABEL_KEYS[field.id];
+      if (key) {
+        const translated = t(key);
+        if (translated !== key) return translated;
+      }
+    }
     if (field.id === 'ref' && field.label === 'Reference') return t('properties.designator');
     if (field.id === 'ref' && field.label === 'Pad Number') return t('properties.padNumber');
     if (field.id === 'value') return t('properties.value');
@@ -64,8 +117,24 @@ export const PropertiesPanel: React.FC = () => {
     return field.label;
   };
 
+  const choiceLabel = (field: PropertyField, choice: { value: string; label: string }): string => {
+    if (ctx?.target === 'tool' && field.id !== 'activeLayerId') {
+      const key = TOOL_PARAM_CHOICE_KEYS[choice.value];
+      if (key) {
+        const translated = t(key);
+        if (translated !== key) return translated;
+      }
+    }
+    return choice.label;
+  };
+
   const commitField = async (field: PropertyField, nextValue: unknown) => {
     if (!activeEngine || !ctx || field.readonly) return;
+    if (ctx.target === 'tool') {
+      await activeEngine.setToolParam(field.id, nextValue);
+      await refreshEngineSnapshot('tool');
+      return;
+    }
     await activeEngine.setProperty(field.id, nextValue, ctx.target);
     await refreshEngineSnapshot(ctx.target);
   };
@@ -239,7 +308,7 @@ export const PropertiesPanel: React.FC = () => {
             )}
             {choices.map((c) => (
               <option key={c.value} value={c.value}>
-                {c.label}
+                {choiceLabel(field, c)}
               </option>
             ))}
           </select>

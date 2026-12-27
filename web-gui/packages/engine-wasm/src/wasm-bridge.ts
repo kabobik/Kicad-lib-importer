@@ -84,7 +84,7 @@ export interface WasmBridgeModule {
   getOutlineJson(): string; // JSON -> EngineOutlineItem[]
   getPropertiesJson(preferredTarget?: PropertyTargetKind): string; // JSON -> PropertyContext
   setPropertyJson(fieldId: string, valueJson: string, target?: PropertyTargetKind): boolean;
-  getToolParamsJson(): string; // JSON -> PropertyField[]
+  getToolParamsJson(toolId?: string): string; // JSON -> PropertyField[]
   setToolParamJson(fieldId: string, valueJson: string): boolean;
 
   // Appearance

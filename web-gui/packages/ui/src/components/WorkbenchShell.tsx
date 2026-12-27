@@ -6,6 +6,7 @@ import type {
   KiCadLibraryPayload,
   ProjectSnapshot,
   PropertyTargetKind,
+  ToolId,
 } from '@kicad-web-gui/protocol';
 import {
   CommandRegistry,
@@ -73,8 +74,6 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
   const openProject = useWorkspaceStore((s) => s.openProject);
   const openDocument = useWorkspaceStore((s) => s.openDocument);
-  const closeTab = useWorkspaceStore((s) => s.closeTab);
-  const closeProject = useWorkspaceStore((s) => s.closeProject);
   const saveTab = useWorkspaceStore((s) => s.saveTab);
   const setActiveTab = useWorkspaceStore((s) => s.setActiveTab);
 
@@ -850,7 +849,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (dialog.kind !== 'none') return;
       const target = e.target as HTMLElement | null;
-      const isInput = Boolean(target?.matches?.('input, textarea, select'));
+      const isInput = Boolean(target?.matches?.('input, textarea, select') || target?.isContentEditable);
       const mod = e.ctrlKey || e.metaKey;
 
       if (mod && e.code === 'KeyS') {
@@ -861,6 +860,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       }
 
       if (isInput) return;
+
+      const hasTool = (eng: EngineAdapter | null, id: ToolId): boolean =>
+        Boolean(eng?.getAvailableTools().some((tool) => tool.id === id));
 
       if (mod) {
         if (e.key === 'PageUp' || e.key === 'PageDown') {
@@ -873,6 +875,26 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
             if (next) setActiveTab(next.id);
           }
           return;
+        }
+        if (e.shiftKey && !e.altKey && activeEngine) {
+          if (e.code === 'KeyM' && hasTool(activeEngine, 'measure')) {
+            e.preventDefault();
+            setPendingPlacePart(null);
+            void activeEngine.setTool('measure');
+            return;
+          }
+          if (e.code === 'KeyT' && activeTab?.kind === 'pcb' && hasTool(activeEngine, 'text')) {
+            e.preventDefault();
+            setPendingPlacePart(null);
+            void activeEngine.setTool('text');
+            return;
+          }
+          if (e.code === 'KeyZ' && activeTab?.kind === 'pcb' && hasTool(activeEngine, 'zone')) {
+            e.preventDefault();
+            setPendingPlacePart(null);
+            void activeEngine.setTool('zone');
+            return;
+          }
         }
         const map: Record<string, string> = {
           KeyO: e.altKey ? 'file.openProject' : 'file.openFile',
@@ -928,6 +950,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       } else if (e.code === 'KeyA') {
         e.preventDefault();
         void eng.setTool('place');
+      } else if (e.code === 'KeyP' && (activeTab?.kind === 'sym' || activeTab?.kind === 'fp') && hasTool(eng, 'place')) {
+        e.preventDefault();
+        setPendingPlacePart(null);
+        void eng.setTool('place');
       } else if (e.code === 'KeyX' && activeTab?.kind === 'pcb') {
         e.preventDefault();
         setPendingPlacePart(null);
@@ -940,6 +966,26 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         e.preventDefault();
         setPendingPlacePart(null);
         void eng.setTool('via');
+      } else if (e.code === 'KeyJ' && activeTab?.kind === 'sch' && hasTool(eng, 'via')) {
+        e.preventDefault();
+        setPendingPlacePart(null);
+        void eng.setTool('via');
+      } else if (e.code === 'KeyL' && activeTab?.kind === 'sch' && hasTool(eng, 'label')) {
+        e.preventDefault();
+        setPendingPlacePart(null);
+        void eng.setTool('label');
+      } else if (e.code === 'KeyL' && (activeTab?.kind === 'sym' || activeTab?.kind === 'fp') && hasTool(eng, 'line')) {
+        e.preventDefault();
+        setPendingPlacePart(null);
+        void eng.setTool('line');
+      } else if (
+        e.code === 'KeyT' &&
+        (activeTab?.kind === 'sch' || activeTab?.kind === 'sym' || activeTab?.kind === 'fp') &&
+        hasTool(eng, 'text')
+      ) {
+        e.preventDefault();
+        setPendingPlacePart(null);
+        void eng.setTool('text');
       }
     };
 

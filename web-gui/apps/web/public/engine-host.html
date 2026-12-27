@@ -142,13 +142,105 @@
       }
 
       function mapActionForTool(kind, toolId) {
-        const board = kind === 'pcb' || kind === 'fp';
-        if (toolId === 'select') return 'common.Interactive.cancel';
-        if (toolId === 'line') return board ? 'pcbnew.InteractiveRouter.SingleTrack' : 'eeschema.DrawingTool.placeWire';
-        if (toolId === 'via') return board ? 'pcbnew.InteractiveRouter.PlaceVia' : 'eeschema.DrawingTool.placeJunction';
-        if (toolId === 'measure') return board ? 'pcbnew.MeasureTool.interactive' : 'eeschema.MeasureTool.interactive';
-        if (toolId === 'place') return board ? 'pcbnew.InteractiveEdit.addFootprint' : 'eeschema.DrawingTool.placeSymbol';
+        if (toolId === 'select') return 'common.InteractiveSelection.selectionTool';
+        if (toolId === 'pan') return null;
+        if (kind === 'sch') {
+          if (toolId === 'line') return 'eeschema.InteractiveDrawingLineWireBus.drawWires';
+          if (toolId === 'via') return 'eeschema.InteractiveDrawing.placeJunction';
+          if (toolId === 'label') return 'eeschema.InteractiveDrawing.placeLabel';
+          if (toolId === 'place') return 'eeschema.InteractiveDrawing.placeSymbol';
+          if (toolId === 'text') return 'eeschema.InteractiveDrawing.placeSchematicText';
+          if (toolId === 'measure') return null;
+          return null;
+        }
+        if (kind === 'sym') {
+          if (toolId === 'place') return 'eeschema.SymbolDrawing.placeSymbolPin';
+          if (toolId === 'line') return 'eeschema.SymbolDrawing.drawSymbolLines';
+          if (toolId === 'rect') return 'eeschema.InteractiveDrawing.drawRectangle';
+          if (toolId === 'circle') return 'eeschema.InteractiveDrawing.drawCircle';
+          if (toolId === 'text') return 'eeschema.SymbolDrawing.placeSymbolText';
+          if (toolId === 'measure') return null;
+          return null;
+        }
+        if (kind === 'fp') {
+          if (toolId === 'place') return 'pcbnew.PadTool.placePad';
+          if (toolId === 'line') return 'pcbnew.InteractiveDrawing.line';
+          if (toolId === 'rect') return 'pcbnew.InteractiveDrawing.rectangle';
+          if (toolId === 'circle') return 'pcbnew.InteractiveDrawing.circle';
+          if (toolId === 'text') return 'pcbnew.InteractiveDrawing.text';
+          if (toolId === 'measure') return 'common.Interactive.measureTool';
+          return null;
+        }
+        // 'pcb'
+        if (toolId === 'line') return 'pcbnew.InteractiveRouter.SingleTrack';
+        if (toolId === 'via') return 'pcbnew.InteractiveDrawing.via';
+        if (toolId === 'zone') return 'pcbnew.InteractiveDrawing.zone';
+        if (toolId === 'place') return 'pcbnew.EditorControl.placeFootprint';
+        if (toolId === 'text') return 'pcbnew.InteractiveDrawing.text';
+        if (toolId === 'measure') return 'common.Interactive.measureTool';
         return null;
+      }
+
+      function getToolsForEditor(editorKind) {
+        const nav = [
+          { id: 'select', label: 'Select', shortcut: 'Esc', icon: 'cursor', group: 'nav' },
+          { id: 'pan', label: 'Pan', shortcut: 'H', icon: 'hand', group: 'nav' },
+        ];
+        if (editorKind === 'sch') {
+          return [
+            ...nav,
+            { id: 'line', label: 'Draw Wire', shortcut: 'W', icon: 'route', group: 'edit' },
+            { id: 'via', label: 'Junction', shortcut: 'J', icon: 'via', group: 'edit' },
+            { id: 'label', label: 'Net Label', shortcut: 'L', icon: 'label', group: 'edit' },
+            { id: 'place', label: 'Place Symbol', shortcut: 'A', icon: 'sym', group: 'edit' },
+            { id: 'text', label: 'Text', shortcut: 'T', icon: 'text', group: 'edit' },
+            { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+          ];
+        }
+        if (editorKind === 'pcb') {
+          return [
+            ...nav,
+            { id: 'line', label: 'Route Track', shortcut: 'X', icon: 'route', group: 'edit' },
+            { id: 'via', label: 'Place Via', shortcut: 'V', icon: 'via', group: 'edit' },
+            { id: 'zone', label: 'Filled Zone', shortcut: 'Ctrl+Shift+Z', icon: 'zone', group: 'edit' },
+            { id: 'place', label: 'Place Footprint', shortcut: 'A', icon: 'fp', group: 'edit' },
+            { id: 'text', label: 'Text', shortcut: 'Ctrl+Shift+T', icon: 'text', group: 'edit' },
+            { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+          ];
+        }
+        if (editorKind === 'sym') {
+          return [
+            ...nav,
+            { id: 'place', label: 'Add Pin', shortcut: 'P', icon: 'pin', group: 'edit' },
+            { id: 'line', label: 'Draw Polyline', shortcut: 'L', icon: 'route', group: 'edit' },
+            { id: 'rect', label: 'Draw Rectangle', icon: 'rect', group: 'edit' },
+            { id: 'circle', label: 'Draw Circle', icon: 'circle', group: 'edit' },
+            { id: 'text', label: 'Add Text', shortcut: 'T', icon: 'text', group: 'edit' },
+            { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+          ];
+        }
+        // 'fp'
+        return [
+          ...nav,
+          { id: 'place', label: 'Add Pad', shortcut: 'P', icon: 'pad', group: 'edit' },
+          { id: 'line', label: 'Draw Line', shortcut: 'L', icon: 'route', group: 'edit' },
+          { id: 'rect', label: 'Draw Rectangle', icon: 'rect', group: 'edit' },
+          { id: 'circle', label: 'Draw Circle', icon: 'circle', group: 'edit' },
+          { id: 'text', label: 'Add Text', shortcut: 'T', icon: 'text', group: 'edit' },
+          { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'ruler', group: 'inspect' },
+        ];
+      }
+
+      function toolLabelFor(editorKind, toolId) {
+        const match = getToolsForEditor(editorKind).find((t) => t.id === toolId);
+        return match ? match.label : String(toolId || 'Select');
+      }
+
+      function editorSubtitleFor(editorKind) {
+        if (editorKind === 'pcb') return 'KiCad PCB Engine (WebGL2 GAL)';
+        if (editorKind === 'fp') return 'KiCad Footprint Editor (WebGL2 GAL)';
+        if (editorKind === 'sym') return 'KiCad Symbol Editor (WebGL2 GAL)';
+        return 'KiCad Schematic Engine (WebGL2 GAL)';
       }
 
       const ALLOWED_CONFIG_FILES = new Set([
@@ -225,6 +317,7 @@
           let dirty = false;
           let lastLayersJson = null;
           let lastSelectionSig = '';
+          let lastPropertyTarget = null;
           let currentInstancePath = '/';
           let lastMarkers = [];
           const pendingMarkerResolvers = [];
@@ -240,6 +333,31 @@
           const pendingGrid = {
             visible: null,
             stepMm: null,
+          };
+
+          let pendingToolParams = {};
+
+          function clearPendingToolParams() {
+            pendingToolParams = {};
+          }
+
+          const fallbackToolState = {
+            trackWidthMm: 0.25,
+            viaDiameterMm: 0.6,
+            viaDrillMm: 0.3,
+            routerMode: 'walkaround',
+            lineWidthMm: 0.15,
+            padType: 'smd',
+            padShape: 'roundrect',
+            padSizeXMm: 1.5,
+            padSizeYMm: 0.8,
+            padDrillMm: 0,
+            padRoundRectRatio: 25,
+            wireAngleMode: '90',
+            defaultTextSizeMm: 1.27,
+            pinLengthMm: 2.54,
+            pinNameSizeMm: 1.27,
+            pinNumberSizeMm: 1.27,
           };
 
           function clearPendingAppearance() {
@@ -354,6 +472,7 @@
             if (!force && rawSel === lastSelectionSig) return;
             lastSelectionSig = rawSel;
             const ids = safeJson(rawSel, []);
+            lastPropertyTarget = ids.length ? 'selection' : null;
             push('selectionChanged', { ids });
             push('outlineChanged', { items: buildOutline() });
             push('propertiesChanged', { context: buildProperties(ids.length ? 'selection' : 'document') });
@@ -471,15 +590,127 @@
               zoom: lastZoom,
               gridVisible,
               gridStepMm,
-              hint: '',
+              hint: toolLabelFor(kind, activeTool),
               activeTool,
               activeLayerId: isBoard ? activeLayerName : undefined,
             };
           }
 
+          function fallbackToolParams(tid) {
+            if (tid === 'select' || tid === 'pan') return [];
+            const fields = [];
+            if (kind === 'pcb') {
+              const app = buildAppearance();
+              const choices = (app.layers || []).map((l) => ({ value: l.id, label: l.id }));
+              fields.push(
+                { id: 'activeLayerId', label: 'Active Layer', kind: 'enum', value: activeLayerName, choices: choices.length ? choices : [{ value: 'F.Cu', label: 'F.Cu' }, { value: 'B.Cu', label: 'B.Cu' }] },
+                { id: 'trackWidthMm', label: 'Track Width', kind: 'unit', value: fallbackToolState.trackWidthMm, unit: 'mm', step: 0.05, min: 0.05, max: 10 },
+                { id: 'viaDiameterMm', label: 'Via Diameter', kind: 'unit', value: fallbackToolState.viaDiameterMm, unit: 'mm', step: 0.05, min: 0.1, max: 10 },
+                { id: 'viaDrillMm', label: 'Via Drill', kind: 'unit', value: fallbackToolState.viaDrillMm, unit: 'mm', step: 0.05, min: 0.05, max: 9.5 },
+                { id: 'routerMode', label: 'Router Mode', kind: 'enum', value: fallbackToolState.routerMode, choices: [{ value: 'highlight', label: 'Highlight Collisions' }, { value: 'shove', label: 'Shove' }, { value: 'walkaround', label: 'Walk Around' }] },
+                { id: 'lineWidthMm', label: 'Line Width', kind: 'unit', value: fallbackToolState.lineWidthMm, unit: 'mm', step: 0.05, min: 0.01, max: 5 },
+              );
+            } else if (kind === 'fp') {
+              const app = buildAppearance();
+              const choices = (app.layers || []).map((l) => ({ value: l.id, label: l.id }));
+              fields.push(
+                { id: 'activeLayerId', label: 'Active Layer', kind: 'enum', value: activeLayerName, choices: choices.length ? choices : [{ value: 'F.Cu', label: 'F.Cu' }] },
+                { id: 'padType', label: 'Pad Type', kind: 'enum', value: fallbackToolState.padType, choices: [{ value: 'smd', label: 'SMD' }, { value: 'thru_hole', label: 'Through-Hole' }, { value: 'np_thru_hole', label: 'NPTH' }] },
+                { id: 'padShape', label: 'Pad Shape', kind: 'enum', value: fallbackToolState.padShape, choices: [{ value: 'rect', label: 'Rectangle' }, { value: 'roundrect', label: 'Rounded Rectangle' }, { value: 'circle', label: 'Circle' }, { value: 'oval', label: 'Oval' }] },
+                { id: 'padSizeXMm', label: 'Pad Size X', kind: 'unit', value: fallbackToolState.padSizeXMm, unit: 'mm', step: 0.05, min: 0.05, max: 50 },
+                { id: 'padSizeYMm', label: 'Pad Size Y', kind: 'unit', value: fallbackToolState.padSizeYMm, unit: 'mm', step: 0.05, min: 0.05, max: 50 },
+                { id: 'padDrillMm', label: 'Pad Drill', kind: 'unit', value: fallbackToolState.padDrillMm, unit: 'mm', step: 0.05, min: 0, max: 50 },
+                { id: 'padRoundRectRatio', label: 'RoundRect Radius', kind: 'number', value: fallbackToolState.padRoundRectRatio, unit: '%', step: 1, min: 0, max: 50 },
+                { id: 'lineWidthMm', label: 'Line Width', kind: 'unit', value: fallbackToolState.lineWidthMm, unit: 'mm', step: 0.05, min: 0.01, max: 5 },
+              );
+            } else if (kind === 'sym') {
+              fields.push(
+                { id: 'pinLengthMm', label: 'Pin Length', kind: 'unit', value: fallbackToolState.pinLengthMm, unit: 'mm', step: 0.25, min: 0.25, max: 25 },
+                { id: 'pinNameSizeMm', label: 'Pin Name Size', kind: 'unit', value: fallbackToolState.pinNameSizeMm, unit: 'mm', step: 0.1, min: 0.2, max: 10 },
+                { id: 'pinNumberSizeMm', label: 'Pin Number Size', kind: 'unit', value: fallbackToolState.pinNumberSizeMm, unit: 'mm', step: 0.1, min: 0.2, max: 10 },
+                { id: 'lineWidthMm', label: 'Line Width', kind: 'unit', value: fallbackToolState.lineWidthMm, unit: 'mm', step: 0.05, min: 0, max: 5 },
+                { id: 'defaultTextSizeMm', label: 'Default Text Size', kind: 'unit', value: fallbackToolState.defaultTextSizeMm, unit: 'mm', step: 0.1, min: 0.2, max: 20 },
+              );
+            } else {
+              fields.push(
+                { id: 'wireAngleMode', label: 'Wire Angle Mode', kind: 'enum', value: fallbackToolState.wireAngleMode, choices: [{ value: '90', label: '90°' }, { value: '45', label: '45°' }, { value: 'free', label: 'Free Angle' }] },
+                { id: 'defaultTextSizeMm', label: 'Default Text Size', kind: 'unit', value: fallbackToolState.defaultTextSizeMm, unit: 'mm', step: 0.1, min: 0.2, max: 20 },
+                { id: 'lineWidthMm', label: 'Line Width', kind: 'unit', value: fallbackToolState.lineWidthMm, unit: 'mm', step: 0.05, min: 0.05, max: 5 },
+              );
+            }
+            fields.push(
+              { id: 'gridStepMm', label: 'Grid Step', kind: 'unit', value: gridStepMm, unit: 'mm', step: 0.05, min: 0.01, max: 25 },
+              { id: 'gridVisible', label: 'Show Grid', kind: 'boolean', value: gridVisible },
+            );
+            return fields;
+          }
+
+          function overlayPendingToolParams(fields) {
+            if (!Array.isArray(fields)) return [];
+            const keys = Object.keys(pendingToolParams);
+            if (!keys.length) return fields;
+            return fields.map((f) => {
+              if (f && typeof f === 'object' && Object.prototype.hasOwnProperty.call(pendingToolParams, f.id)) {
+                return { ...f, value: pendingToolParams[f.id] };
+              }
+              return f;
+            });
+          }
+
+          function readToolParamsJson(toolIdOpt) {
+            const tid = (typeof toolIdOpt === 'string' && toolIdOpt) ? toolIdOpt : activeTool;
+            if (tid === 'select' || tid === 'pan') return '[]';
+            const m = getMod();
+            if (m && typeof m.kicadWebGetToolParams === 'function') {
+              const raw = m.kicadWebGetToolParams(String(tid)) || '[]';
+              if (Object.keys(pendingToolParams).length > 0) {
+                return JSON.stringify(overlayPendingToolParams(safeJson(raw, [])));
+              }
+              return raw;
+            }
+            return JSON.stringify(overlayPendingToolParams(fallbackToolParams(tid)));
+          }
+
+          function applySetToolParam(fieldId, valueJson) {
+            const key = String(fieldId);
+            const rawVal = typeof valueJson === 'string' ? valueJson : JSON.stringify(valueJson);
+            const parsedVal = safeJson(rawVal, rawVal);
+            const m = getMod();
+            let ok = false;
+            if (m && typeof m.kicadWebSetToolParam === 'function') {
+              ok = Boolean(m.kicadWebSetToolParam(key, rawVal));
+              if (!ok) return false;
+            } else {
+              ok = true;
+              if (key in fallbackToolState) {
+                fallbackToolState[key] = parsedVal;
+              }
+            }
+            pendingToolParams[key] = parsedVal;
+            lastPropertyTarget = 'tool';
+            if (key === 'activeLayerId' && typeof parsedVal === 'string' && parsedVal) {
+              activeLayerName = parsedVal;
+              pendingAppearance.activeLayerId = parsedVal;
+            } else if (key === 'gridVisible') {
+              gridVisible = Boolean(parsedVal);
+              pendingGrid.visible = gridVisible;
+            } else if (key === 'gridStepMm' && typeof parsedVal === 'number' && Number.isFinite(parsedVal) && parsedVal > 0) {
+              gridStepMm = parsedVal;
+              pendingGrid.stepMm = gridStepMm;
+            }
+            push('statusChanged', buildStatus());
+            push('appearanceChanged', { state: buildAppearance() });
+            push('propertiesChanged', { context: buildProperties('tool') });
+            return true;
+          }
+
           function buildOutline() {
             const m = getMod();
             if (!m) return [];
+            if ((kind === 'sym' || kind === 'fp') && typeof m.kicadWebGetOutline === 'function') {
+              const parsed = safeJson(m.kicadWebGetOutline(), null);
+              if (Array.isArray(parsed)) return parsed;
+            }
             const selectedIds = new Set(safeJson(m.kicadCollabGetSelection?.(), []));
             if (!isBoard && typeof m.kicadSheetSymbols === 'function') {
               const syms = safeJson(m.kicadSheetSymbols(), []);
@@ -506,7 +737,49 @@
           }
 
           function buildProperties(preferredTarget) {
+            if (preferredTarget === 'document' || preferredTarget === 'selection' || preferredTarget === 'tool') {
+              lastPropertyTarget = preferredTarget;
+            }
             const m = getMod();
+            const selectedIds = m ? safeJson(m.kicadCollabGetSelection?.(), []) : [];
+            const toolIsEditing = activeTool !== 'select' && activeTool !== 'pan';
+            const toolParams = toolIsEditing ? safeJson(readToolParamsJson(activeTool), []) : [];
+            const hasToolParams = Array.isArray(toolParams) && toolParams.length > 0;
+            const toolLabel = toolLabelFor(kind, activeTool);
+
+            const ensureToolAlternate = (alts) => {
+              const list = Array.isArray(alts) ? alts.slice() : [];
+              if (hasToolParams && !list.some((t) => t && t.target === 'tool')) {
+                list.push({ target: 'tool', label: toolLabel });
+              }
+              return list;
+            };
+
+            if (
+              (preferredTarget === 'tool' && hasToolParams) ||
+              (preferredTarget !== 'document' && selectedIds.length === 0 && toolIsEditing && hasToolParams)
+            ) {
+              const toolAlts = [{ target: 'document', label: entryFile || 'Document' }];
+              if (selectedIds.length > 0) {
+                toolAlts.push({ target: 'selection', label: `Selection (${selectedIds.length})` });
+              }
+              toolAlts.push({ target: 'tool', label: toolLabel });
+              return {
+                target: 'tool',
+                title: toolLabel,
+                subtitle: editorSubtitleFor(kind),
+                iconKind: activeTool,
+                alternateTargets: toolAlts,
+                groups: [
+                  {
+                    id: 'tool',
+                    label: 'Tool Parameters',
+                    fields: toolParams,
+                  },
+                ],
+              };
+            }
+
             if (preferredTarget !== 'document' && m && typeof m.kicadWebGetProperties === 'function') {
               const raw = m.kicadWebGetProperties();
               if (raw) {
@@ -515,16 +788,24 @@
                   if (Array.isArray(ctx.alternateTargets) && ctx.alternateTargets.length) {
                     ctx.alternateTargets[0].label = entryFile || ctx.alternateTargets[0].label;
                   }
+                  ctx.alternateTargets = ensureToolAlternate(ctx.alternateTargets);
                   return ctx;
                 }
               }
             }
-            const selectedIds = m ? safeJson(m.kicadCollabGetSelection?.(), []) : [];
+
+            const docAlts = [];
+            if (selectedIds.length) {
+              docAlts.push({ target: 'selection', label: `Selection (${selectedIds.length})` });
+            }
+            if (hasToolParams) {
+              docAlts.push({ target: 'tool', label: toolLabel });
+            }
             return {
               target: 'document',
               title: entryFile || 'Document',
-              subtitle: isBoard ? 'KiCad PCB Engine (WebGL2 GAL)' : 'KiCad Schematic Engine (WebGL2 GAL)',
-              alternateTargets: selectedIds.length ? [{ target: 'selection', label: `Selection (${selectedIds.length})` }] : [],
+              subtitle: editorSubtitleFor(kind),
+              alternateTargets: docAlts,
               groups: [
                 {
                   id: 'doc',
@@ -623,6 +904,10 @@
                 push('outlineChanged', { items: buildOutline() });
                 const ctx = safeJson(jsonStr, null);
                 push('propertiesChanged', { context: (ctx && ctx.title) ? ctx : buildProperties('selection') });
+              },
+              onToolParamsState(_jsonStr) {
+                clearPendingToolParams();
+                push('propertiesChanged', { context: buildProperties(lastPropertyTarget === 'tool' ? 'tool' : undefined) });
               },
               onGridState(jsonStr) {
                 clearPendingAppearance();
@@ -816,6 +1101,9 @@
               }
             },
             async openDocument(entryPath, _docKind, projectManifestPath) {
+              activeTool = 'select';
+              lastPropertyTarget = null;
+              clearPendingToolParams();
               entryFile = safeRel(entryPath);
               projectManifest = projectManifestPath ? safeRel(projectManifestPath) : '';
               await bootRuntimeIfNeeded();
@@ -872,6 +1160,9 @@
               return true;
             },
             closeDocument() {
+              activeTool = 'select';
+              lastPropertyTarget = null;
+              clearPendingToolParams();
               eventHandler = null;
               const waiters = pendingMarkerResolvers.splice(0, pendingMarkerResolvers.length);
               for (const resolve of waiters) {
@@ -980,7 +1271,10 @@
             getPropertiesJson(preferredTarget) {
               return JSON.stringify(buildProperties(preferredTarget));
             },
-            setPropertyJson(fieldId, valueJson) {
+            setPropertyJson(fieldId, valueJson, target) {
+              if (target === 'tool') {
+                return applySetToolParam(fieldId, valueJson);
+              }
               const m = getMod();
               if (!m) return false;
               if (typeof m.kicadWebSetProperty === 'function') {
@@ -990,11 +1284,11 @@
               }
               return false;
             },
-            getToolParamsJson() {
-              return '[]';
+            getToolParamsJson(toolIdOpt) {
+              return readToolParamsJson(toolIdOpt);
             },
-            setToolParamJson() {
-              return false;
+            setToolParamJson(fieldId, valueJson) {
+              return applySetToolParam(fieldId, valueJson);
             },
             getAppearanceJson() {
               return JSON.stringify(buildAppearance());
@@ -1088,23 +1382,26 @@
               }
             },
             getAvailableToolsJson() {
-              return JSON.stringify([
-                { id: 'select', label: 'Select', shortcut: 'Esc', icon: 'select', group: 'nav' },
-                { id: 'pan', label: 'Pan', shortcut: 'H', icon: 'pan', group: 'nav' },
-                { id: 'line', label: isBoard ? 'Route Track' : 'Draw Wire', shortcut: isBoard ? 'X' : 'W', icon: 'route', group: 'edit' },
-                { id: 'via', label: isBoard ? 'Place Via' : 'Junction', shortcut: isBoard ? 'V' : 'J', icon: 'via', group: 'edit' },
-                { id: 'place', label: isBoard ? 'Place Footprint' : 'Place Symbol', shortcut: 'A', icon: 'chip', group: 'edit' },
-                { id: 'measure', label: 'Measure', shortcut: 'Ctrl+Shift+M', icon: 'measure', group: 'inspect' },
-              ]);
+              return JSON.stringify(getToolsForEditor(kind));
             },
             setTool(toolId) {
-              activeTool = toolId;
-              const act = mapActionForTool(kind, toolId);
+              activeTool = toolId || 'select';
+              lastPropertyTarget = null;
+              clearPendingToolParams();
+              const act = mapActionForTool(kind, activeTool);
               if (act) getMod()?.kicadTestRunAction?.(act);
+              push('toolChanged', { tool: activeTool, hint: toolLabelFor(kind, activeTool) });
+              push('statusChanged', buildStatus());
+              push('propertiesChanged', { context: buildProperties() });
             },
             cancelTool() {
               activeTool = 'select';
+              lastPropertyTarget = null;
+              clearPendingToolParams();
               getMod()?.kicadTestRunAction?.('common.Interactive.cancel');
+              push('toolChanged', { tool: 'select', hint: toolLabelFor(kind, 'select') });
+              push('statusChanged', buildStatus());
+              push('propertiesChanged', { context: buildProperties() });
             },
             runAction(actionId) {
               if (actionId === 'kicad.show3d') {
